@@ -1,6 +1,7 @@
 import typing
 
 import ezmsg.core as ez
+import numpy as np
 from ezmsg.baseproc import BaseAdaptiveTransformer, BaseAdaptiveTransformerUnit
 from ezmsg.baseproc.util.profile import profile_subpub
 from ezmsg.util.messages.axisarray import AxisArray
@@ -103,6 +104,20 @@ class TransformerProcessor(
         x, _ = self._ensure_batched(x)
         if x.shape[0] > 1:
             raise ValueError("Autoregressive decoding only supports batch size 1.")
+        if x.shape[1] == 0:
+            # No samples (e.g. an end-of-stream marker): nothing to predict. Running the decoder anyway
+            # emitted a prediction and appended it to the context later steps decode from.
+            dtype = np.float32 if self.settings.single_precision else np.float64
+            return [
+                replace(
+                    message,
+                    data=np.zeros((0, ax.data.shape[0]), dtype=dtype),
+                    axes={**message.axes, "ch": ax},
+                    key=key,
+                    config_id=self._state.configs[key].update(message.config_id),
+                )
+                for key, ax in self._state.chan_ax.items()
+            ]
 
         with torch.no_grad():
             y_pred = self._state.model(x, tgt=self._state.tgt_cache)
