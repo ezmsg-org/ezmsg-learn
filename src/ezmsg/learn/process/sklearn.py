@@ -211,6 +211,7 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
             if expected != n_input:
                 raise ValueError(f"Model expects {expected} features, but got {n_input}")
 
+        classes = getattr(self._state.model, "classes_", None)
         if X.shape[0] == 0:
             # No samples (e.g. an end-of-stream marker): nothing to predict, and models refuse to.
             if self._state.chan_ax is None:
@@ -221,7 +222,15 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
                 y_pred = np.asarray(self._state.model.predict_proba(X))
             elif hasattr(self._state.model, "predict_proba_many"):  # River classifiers
                 df_X = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
-                y_pred = np.asarray(self._state.model.predict_proba_many(df_X))
+                proba = self._state.model.predict_proba_many(df_X)
+                # River has no classes_: its columns are the classes, in the order it first saw them.
+                if self._state.chan_ax is None:
+                    classes = proba.columns.to_numpy()
+                else:
+                    # ponytail: a class first seen after the labels were fixed is dropped; rebuild the
+                    # processor (or pass partial_fit_classes up front) if the class set can grow.
+                    proba = proba.reindex(columns=self._state.chan_ax.data, fill_value=0.0)
+                y_pred = proba.to_numpy()
             else:
                 raise NotImplementedError(
                     f"Model {type(self._state.model).__name__} does not support "
@@ -247,11 +256,12 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
         y_pred = y_pred.reshape(output_shape)
 
         if self._state.chan_ax is None:
-            if self.settings.predict_method == PredictMethod.PREDICT_PROBA and (
-                getattr(self._state.model, "classes_", None) is not None
-                and len(self._state.model.classes_) == output_shape[1]
+            if (
+                self.settings.predict_method == PredictMethod.PREDICT_PROBA
+                and classes is not None
+                and len(classes) == output_shape[1]
             ):
-                chan_labels = np.asarray(self._state.model.classes_)
+                chan_labels = np.asarray(classes)
             else:
                 chan_labels = np.arange(output_shape[1])
             self._state.chan_ax = with_fingerprint(AxisArray.CoordinateAxis(data=chan_labels, dims=["ch"]))
