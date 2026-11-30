@@ -8,6 +8,7 @@ from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
 from .._optional import missing_extra
+from ..util import feature_dim
 from .base import ModelInitMixin
 from .torch import (
     TorchModelSettings,
@@ -112,7 +113,7 @@ class TransformerProcessor(
                 replace(
                     message,
                     data=np.zeros((0, ax.data.shape[0]), dtype=dtype),
-                    axes={**message.axes, "ch": ax},
+                    axes={**message.axes, feature_dim(message): ax},
                     key=key,
                     config_id=self._state.configs[key].update(message.config_id),
                 )
@@ -137,7 +138,7 @@ class TransformerProcessor(
                 replace(
                     message,
                     data=out.squeeze(0).cpu().numpy(),
-                    axes={**message.axes, "ch": self._state.chan_ax[key]},
+                    axes={**message.axes, feature_dim(message): self._state.chan_ax[key]},
                     key=key,
                     config_id=self._state.configs[key].update(message.config_id),
                 )
@@ -148,7 +149,7 @@ class TransformerProcessor(
                 replace(
                     message,
                     data=y_pred.squeeze(0).cpu().numpy(),
-                    axes={**message.axes, "ch": self._state.chan_ax["output"]},
+                    axes={**message.axes, feature_dim(message): self._state.chan_ax["output"]},
                     config_id=self._state.configs["output"].update(message.config_id),
                 )
             ]

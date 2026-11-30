@@ -7,6 +7,7 @@ from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
     processor_state,
+    resolve_stream_dim,
 )
 from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray, compute_config_id, replace
@@ -62,14 +63,14 @@ class LinearRegressorTransformer(
 
     def _hash_message(self, message: AxisArray) -> int:
         # The fitted model is sized to the features per sample; labels, key and dtype do not matter to it.
-        return feature_count(message, "time")
+        return feature_count(message, resolve_stream_dim(message, self.STREAMING_DIMS))
 
     def _reset_state(self, message: AxisArray) -> None:
         # A new feature count: the fit no longer applies, so start again from the settings' model.
         self._init_model()
         self.state.template = None
         expected = getattr(self.state.model, "n_features_in_", None)
-        n_features = feature_count(message, "time")
+        n_features = feature_count(message, resolve_stream_dim(message, self.STREAMING_DIMS))
         if expected is not None and expected != n_features:
             raise ValueError(
                 f"Model from {self.settings.settings_path} expects {expected} features, but got {n_features}"
@@ -101,17 +102,13 @@ class LinearRegressorTransformer(
         else:
             # sklearn will not predict for no samples (e.g. an end-of-stream marker).
             preds = np.zeros((0, *np.shape(self.state.model.coef_)[:-1]))
+        # The prediction runs along the template's stream dim, timed by the signal's.
+        out_dim = resolve_stream_dim(self.state.template, self.STREAMING_DIMS)
         return replace(
             self.state.template,
             data=preds,
-            axes={
-                **self.state.template.axes,
-                "time": replace(
-                    message.axes["time"],
-                    offset=message.axes["time"].offset,
-                ),
-            },
-            stream_dim="time",
+            axes={**self.state.template.axes, out_dim: message.axes[resolve_stream_dim(message, self.STREAMING_DIMS)]},
+            stream_dim=out_dim,
             segment=message.segment,
             config_id=self.state.configs.update(message.config_id),
         )

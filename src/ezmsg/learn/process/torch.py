@@ -16,7 +16,7 @@ from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
 from .._optional import missing_extra
-from ..util import with_fingerprint
+from ..util import feature_dim, with_fingerprint
 from .base import ModelInitMixin
 
 try:
@@ -198,7 +198,7 @@ class TorchProcessorMixin:
                     data=value.cpu().numpy().squeeze(0) if added_batch_dim else value.cpu().numpy(),
                     axes={
                         **message.axes,
-                        "ch": self._state.chan_ax[key],
+                        feature_dim(message): self._state.chan_ax[key],
                     },
                     key=key,
                     config_id=self._state.configs[key].update(message.config_id),
@@ -213,19 +213,20 @@ class TorchProcessorMixin:
                 data=output.cpu().numpy().squeeze(0) if added_batch_dim else output.cpu().numpy(),
                 axes={
                     **message.axes,
-                    "ch": self._state.chan_ax["output"],
+                    feature_dim(message): self._state.chan_ax["output"],
                 },
                 config_id=self._state.configs["output"].update(message.config_id),
             )
         ]
 
     def _hash_message(self, message: AxisArray) -> int:
-        # The model is built for the number of input channels. Input is cast to the settings' dtype and
+        # The model is built for the number of input features. Input is cast to the settings' dtype and
         # device, so neither the message's dtype nor its backend matters; nor do labels or key.
-        return message.data.shape[message.get_axis_idx("ch")]
+        # The feature dim's name does: the output axes are built under it.
+        return hash((feature_dim(message), message.data.shape[-1]))
 
     def _common_reset_state(self: P, message: AxisArray, model_kwargs: dict) -> None:
-        n_input = message.data.shape[message.get_axis_idx("ch")]
+        n_input = message.data.shape[-1]
 
         if "input_size" in model_kwargs:
             if model_kwargs["input_size"] != n_input:
@@ -264,7 +265,7 @@ class TorchProcessorMixin:
             head: with_fingerprint(
                 AxisArray.CoordinateAxis(
                     data=np.array([f"{head}_ch{_}" for _ in range(size)]),
-                    dims=["ch"],
+                    dims=[feature_dim(message)],
                 )
             )
             for head, size in output_sizes.items()

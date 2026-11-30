@@ -32,6 +32,15 @@ def with_fingerprint(axis: AxisArray.CoordinateAxis) -> AxisArray.CoordinateAxis
     return axis
 
 
+def feature_dim(message: AxisArray) -> str:
+    """The dimension a model reads its features from, and writes its outputs along: the innermost.
+
+    Models here take ``(samples, features)``: sklearn after ``reshape(-1, n_features)``, torch
+    batch-first. So the features must be the last dimension, whatever it is called.
+    """
+    return message.dims[-1]
+
+
 def feature_count(message: AxisArray, stream_dim: str) -> int:
     """Features per sample: the product of the lengths of every dimension except *stream_dim*.
 

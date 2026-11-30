@@ -18,12 +18,13 @@ from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
     processor_state,
+    resolve_stream_dim,
 )
 from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray, compute_config_id, replace
 
 from .._optional import missing_extra
-from ..util import AdaptiveLinearRegressor, RegressorType, get_regressor, with_fingerprint
+from ..util import AdaptiveLinearRegressor, RegressorType, feature_dim, get_regressor, with_fingerprint
 
 try:
     import pandas as pd
@@ -83,24 +84,28 @@ def _prediction_template(message: AxisArray) -> AxisArray:
 
 
 def _prediction_template_from_signal(message: AxisArray, output_labels: list[typing.Hashable]) -> AxisArray:
-    n_time = message.data.shape[message.get_axis_idx("time")]
+    # Without a target message to copy, predictions take the signal's stream dim and its feature dim's name.
+    stream, features = resolve_stream_dim(message), feature_dim(message)
+    n_time = message.data.shape[message.get_axis_idx(stream)]
     return AxisArray(
         data=np.empty((n_time, len(output_labels))),
-        dims=["time", "ch"],
+        dims=[stream, features],
         axes={
-            "time": replace(message.axes["time"], offset=message.axes["time"].offset),
-            "ch": with_fingerprint(AxisArray.CoordinateAxis(data=np.asarray(output_labels), dims=["ch"])),
+            stream: message.axes[stream],
+            features: with_fingerprint(AxisArray.CoordinateAxis(data=np.asarray(output_labels), dims=[features])),
         },
         key=message.key + "_pred",
     )
 
 
 def _output_labels(message: AxisArray) -> list[typing.Hashable]:
-    if "ch" not in message.axes:
+    # A 1-D target has no feature dim: its only dim is the stream's.
+    labels = message.axes.get(feature_dim(message)) if len(message.dims) > 1 else None
+    if not hasattr(labels, "data"):
         data = np.asarray(message.data)
         width = data.shape[-1] if data.ndim > 1 else 1
         return [f"ch{idx}" for idx in range(width)]
-    return _axis_labels(message.axes["ch"].data)
+    return _axis_labels(labels.data)
 
 
 def _is_fitted(model) -> bool:
@@ -230,7 +235,7 @@ class AdaptiveLinearRegressorTransformer(
         else:
             # sklearn path: permute then convert to numpy
             X = message.data
-            ax_idx = message.get_axis_idx("time")
+            ax_idx = message.get_axis_idx(resolve_stream_dim(message, self.STREAMING_DIMS))
             if ax_idx != 0:
                 perm = (ax_idx,) + tuple(i for i in range(X.ndim) if i != ax_idx)
                 X = xp.permute_dims(X, perm)
@@ -287,14 +292,13 @@ class AdaptiveLinearRegressorTransformer(
                 self.state.configs = None
             if self.state.configs is None:
                 self.state.configs = ConfigChain(compute_config_id(template))
+            # The prediction runs along the template's stream dim, timed by the signal's.
+            out_dim = resolve_stream_dim(template, self.STREAMING_DIMS)
             return replace(
                 template,
                 data=preds,
-                axes={
-                    **template.axes,
-                    "time": message.axes["time"],
-                },
-                stream_dim="time",
+                axes={**template.axes, out_dim: message.axes[resolve_stream_dim(message, self.STREAMING_DIMS)]},
+                stream_dim=out_dim,
                 segment=message.segment,
                 config_id=self.state.configs.update(message.config_id),
             )

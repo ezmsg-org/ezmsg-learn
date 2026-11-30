@@ -2,12 +2,13 @@ import typing
 
 import ezmsg.core as ez
 import numpy as np
-from ezmsg.baseproc import BaseAdaptiveTransformer, BaseAdaptiveTransformerUnit
+from ezmsg.baseproc import BaseAdaptiveTransformer, BaseAdaptiveTransformerUnit, resolve_stream_dim
 from ezmsg.baseproc.util.profile import profile_subpub
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
 from .._optional import missing_extra
+from ..util import feature_dim
 from .base import ModelInitMixin
 from .torch import (
     TorchModelSettings,
@@ -68,6 +69,8 @@ class RNNProcessor(
 ):
     # The mixin follows the base class in the MRO, so its hash must be named here to take effect.
     _hash_message = TorchProcessorMixin._hash_message
+    # Windowed (win, time, ch) input accumulates along win; raw (time, ch) along time.
+    STREAMING_DIMS = ("win", "time")
 
     def _infer_output_sizes(self, model: torch.nn.Module, n_input: int) -> dict[str, int]:
         """Simple inference to get output channel size."""
@@ -100,22 +103,26 @@ class RNNProcessor(
             if batch_size < 2:
                 # Single window, so preserve
                 preserve_state = True
-            elif "time" not in axes or "win" not in axes:
-                # Default fallback
-                ez.logger.warning("Missing 'time' or 'win' axis for auto preserve-state logic. Defaulting to reset.")
-                preserve_state = False
             else:
-                # Calculate stride between windows (assuming uniform spacing)
-                win_stride = axes["win"].gain
-                # Calculate window length from time axis length and gain
-                time_len = message.data.shape[message.get_axis_idx("time")]
-                gain = getattr(axes["time"], "gain", None)
-                if gain is None:
-                    ez.logger.warning("Time axis gain not found, using default gain of 1.0.")
-                    gain = 1.0  # fallback default
-                win_len = time_len * gain
-                # Determine if we should preserve state
-                preserve_state = win_stride >= win_len
+                # (win, time, ch): windows accumulate along the stream dim; each spans the sequence dim.
+                win_dim = resolve_stream_dim(message, self.STREAMING_DIMS)
+                seq_dims = [d for d in message.dims if d not in (win_dim, feature_dim(message))]
+                win_stride = getattr(axes.get(win_dim), "gain", None)
+                if len(seq_dims) != 1 or win_stride is None or seq_dims[0] not in axes:
+                    ez.logger.warning(
+                        "Cannot read the window stride and length for auto preserve-state logic. Defaulting to reset."
+                    )
+                    preserve_state = False
+                else:
+                    # Calculate window length from the sequence axis length and gain
+                    time_len = message.data.shape[message.get_axis_idx(seq_dims[0])]
+                    gain = getattr(axes[seq_dims[0]], "gain", None)
+                    if gain is None:
+                        ez.logger.warning("Sequence axis gain not found, using default gain of 1.0.")
+                        gain = 1.0  # fallback default
+                    win_len = time_len * gain
+                    # Preserve if windows do NOT overlap: stride >= window length
+                    preserve_state = win_stride >= win_len
 
         # Preserve if windows do NOT overlap: stride >= window length
         if not preserve_state:
@@ -136,7 +143,7 @@ class RNNProcessor(
                 replace(
                     message,
                     data=np.zeros((*message.data.shape[:-1], ax.data.shape[0]), dtype=dtype),
-                    axes={**message.axes, "ch": ax},
+                    axes={**message.axes, feature_dim(message): ax},
                     key=key,
                     config_id=self._state.configs[key].update(message.config_id),
                 )
@@ -180,7 +187,7 @@ class RNNProcessor(
             replace(
                 message,
                 data=out,
-                axes={**message.axes, "ch": self._state.chan_ax[key]},
+                axes={**message.axes, feature_dim(message): self._state.chan_ax[key]},
                 key=key,
                 config_id=self._state.configs[key].update(message.config_id),
             )
