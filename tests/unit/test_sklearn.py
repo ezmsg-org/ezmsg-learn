@@ -339,3 +339,28 @@ def test_feature_count_change_rebuilds_model_and_channels(input_axisarray, label
     out = proc(wider)
     assert out.data.shape == (10, 3)
     np.testing.assert_array_equal(out.axes["ch"].data, [0, 1, 2])
+
+
+def test_river_predict_proba_labels_are_the_classes():
+    """#17: River probabilities were labelled 0..n-1, though River orders columns by first-seen class."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((200, 3))
+    y = np.where(X[:, 0] > 0, "right", "left")
+    msg = AxisArray(
+        X,
+        dims=["time", "ch"],
+        axes={
+            "time": AxisArray.TimeAxis(fs=10.0),
+            "ch": AxisArray.CoordinateAxis(data=np.array(["a", "b", "c"]), dims=["ch"]),
+        },
+    )
+    proc = SklearnModelProcessor(model_class="river.naive_bayes.GaussianNB", predict_method="predict_proba")
+    proc.fit(X, y)
+
+    for _ in range(2):  # the second call reuses the labels fixed by the first
+        out = proc(msg)
+        labels = list(out.axes["ch"].data)
+        assert sorted(labels) == ["left", "right"]
+        p_right = out.data[:, labels.index("right")]
+        assert p_right[X[:, 0] > 0].mean() > 0.7
+        assert p_right[X[:, 0] < 0].mean() < 0.3
