@@ -365,3 +365,121 @@ def test_rnn_preserve_state_batch_size_change():
 
     # Values should be different because state should not be reset
     assert not np.allclose(val0, val1)
+
+
+# --- batch_train (PR #16) ---------------------------------------------------------------------------
+
+from ezmsg.learn.model.rnn import RNNModel  # noqa: E402
+
+
+class NoLensRNN(RNNModel):
+    """A custom model whose forward does not accept ``input_lens``."""
+
+    def forward(self, x, hx=None):
+        return super().forward(x, hx=hx)
+
+
+N_BATCH, N_TIME, N_CH, N_CLASSES = 3, 20, 4, 5
+
+
+def _batch_message(attrs: dict | None = None, target=None) -> AxisArray:
+    msg = AxisArray(
+        data=np.random.default_rng(0).standard_normal((N_BATCH, N_TIME, N_CH)).astype(np.float32),
+        dims=["win", "time", "ch"],
+        axes={
+            "win": AxisArray.LinearAxis(unit="s", gain=1.0),
+            "time": AxisArray.TimeAxis(fs=100.0),
+            "ch": AxisArray.CoordinateAxis(data=np.array([f"ch{i}" for i in range(N_CH)]), dims=["ch"]),
+        },
+    )
+    if target is None:
+        target = np.zeros((N_BATCH, N_TIME, 2), dtype=np.float32)
+    return replace(msg, attrs={**(attrs or {}), "trigger": SampleTriggerMessage(timestamp=0.0, value=target)})
+
+
+def _batch_proc(loss_fn, output_size=2, **kwargs) -> RNNProcessor:
+    proc = RNNProcessor(
+        single_precision=True,
+        device="cpu",
+        batch_train=True,
+        learning_rate=1e-2,
+        scheduler_gamma=0.0,
+        loss_fn=loss_fn,
+        model_kwargs={"hidden_size": 8, "output_size": output_size},
+        **kwargs,
+    )
+    proc(_batch_message())  # build the model
+    return proc
+
+
+def _record_train_steps(proc, monkeypatch) -> list[dict]:
+    calls, train_step = [], proc._train_step
+
+    def spy(X, y_targ, loss_fns, input_lens=None, target_lens=None):
+        calls.append({"X": X, "input_lens": input_lens, "target_lens": target_lens})
+        train_step(X, y_targ, loss_fns, input_lens=input_lens, target_lens=target_lens)
+
+    monkeypatch.setattr(proc, "_train_step", spy)
+    return calls
+
+
+def test_batch_train_takes_one_step_with_lengths(monkeypatch):
+    proc = _batch_proc(torch.nn.MSELoss())
+    calls = _record_train_steps(proc, monkeypatch)
+    proc.partial_fit(_batch_message({"data_len": [20, 12, 7]}))
+    assert len(calls) == 1
+    assert calls[0]["X"].shape == (N_BATCH, N_TIME, N_CH)
+    assert calls[0]["input_lens"].tolist() == [20, 12, 7]
+    assert calls[0]["input_lens"].device.type == "cpu"  # pack_padded_sequence needs CPU lengths
+
+
+def test_batch_train_without_lengths_warns_and_still_takes_one_step(monkeypatch):
+    """Kyle's review: falling back to per-sample steps defeated batch_train."""
+    proc = _batch_proc(torch.nn.MSELoss())
+    calls = _record_train_steps(proc, monkeypatch)
+    warnings = []
+    monkeypatch.setattr("ezmsg.learn.process.rnn.ez.logger.warning", warnings.append)
+    proc.partial_fit(_batch_message())
+    assert len(calls) == 1 and calls[0]["input_lens"] is None
+    assert len(warnings) == 1 and "data_len" in warnings[0]
+
+
+def test_custom_model_without_input_lens_still_trains():
+    """Kyle's review: input_lens was passed even when unset, breaking models whose forward lacks it."""
+    proc = _batch_proc(torch.nn.MSELoss(), model_class=f"{NoLensRNN.__module__}.NoLensRNN")
+    before = [p.detach().clone() for p in proc.state.model.parameters()]
+    proc.partial_fit(_batch_message())
+    assert any(not torch.equal(a, b) for a, b in zip(before, proc.state.model.parameters()))
+
+
+class RecordingCTCLoss(torch.nn.CTCLoss):
+    def forward(self, log_probs, targets, input_lengths, target_lengths):
+        self.seen = (log_probs.detach(), targets, input_lengths, target_lengths)
+        self.loss = super().forward(log_probs, targets, input_lengths, target_lengths)
+        return self.loss
+
+
+def test_ctc_batch_train_reads_padded_targets_per_sequence():
+    """Kyle's review: flattening padded (N, S) targets read one sequence's padding as the next one's start."""
+    loss_fn = RecordingCTCLoss()
+    proc = _batch_proc(loss_fn, output_size=N_CLASSES)
+    target_lens = [4, 2, 3]
+    targets = np.zeros((N_BATCH, 4), dtype=np.float32)  # class indices; 0 is CTC's blank, used here as padding
+    for i, n in enumerate(target_lens):
+        targets[i, :n] = np.arange(1, n + 1)
+    proc.partial_fit(_batch_message({"data_len": [20, 12, 7], "trigger_len": target_lens}, target=targets))
+
+    log_probs, seen_targets, input_lengths, target_lengths = loss_fn.seen
+    assert seen_targets.shape == (N_BATCH, 4)
+    # The same loss from CTC's other form, the unpadded targets concatenated, proves each row was read alone.
+    concatenated = torch.cat([torch.as_tensor(targets[i, :n]) for i, n in enumerate(target_lens)]).long()
+    expected = torch.nn.functional.ctc_loss(log_probs, concatenated, input_lengths, target_lengths)
+    torch.testing.assert_close(loss_fn.loss.detach(), expected)
+
+
+def test_ctc_without_lengths_raises_before_training():
+    proc = _batch_proc(torch.nn.CTCLoss(), output_size=N_CLASSES)
+    before = [p.detach().clone() for p in proc.state.model.parameters()]
+    with pytest.raises(ValueError, match="data_len"):
+        proc.partial_fit(_batch_message({"data_len": [20, 12, 7]}, target=np.ones((N_BATCH, 4), np.float32)))
+    assert all(torch.equal(a, b) for a, b in zip(before, proc.state.model.parameters()))
