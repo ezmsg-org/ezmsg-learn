@@ -40,6 +40,21 @@ class RNNSettings(TorchModelSettings):
     If False, the hidden state will be reset at the start of each window.
     If "auto", preserve if there is no overlap in time windows, otherwise reset.
     """
+    batch_train: bool = False
+    """
+    When True, ``partial_fit`` trains on the whole batch of sequences in one forward/backward pass.
+    When False, it trains each sample individually (the default).
+
+    In batch mode the training message may carry, in ``attrs``:
+
+    - ``"data_len"``: the valid length of each input sequence, shape ``(batch,)``. The model then
+      runs over packed sequences, so it never sees the padding. Without it, every sequence is
+      treated as full length. Padded timesteps still enter non-CTC losses either way: the loss is
+      not masked.
+    - ``"trigger_len"``: the valid length of each target sequence, shape ``(batch,)``.
+
+    ``torch.nn.CTCLoss`` requires both. Its targets are class indices, padded to ``(batch, S)``.
+    """
 
 
 class RNNState(TorchModelState):
@@ -180,8 +195,12 @@ class RNNProcessor(
         X: torch.Tensor,
         y_targ: dict[str, torch.Tensor],
         loss_fns: dict[str, torch.nn.Module],
+        input_lens: torch.Tensor | None = None,
+        target_lens: torch.Tensor | None = None,
     ) -> None:
-        y_pred, self._state.hx = self._state.model(X, hx=self._state.hx)
+        # Only when set: custom models need not accept input_lens.
+        kwargs = {} if input_lens is None else {"input_lens": input_lens}
+        y_pred, self._state.hx = self._state.model(X, hx=self._state.hx, **kwargs)
         if not isinstance(y_pred, dict):
             y_pred = {"output": y_pred}
 
@@ -193,6 +212,20 @@ class RNNProcessor(
                 raise ValueError(f"Loss function for key '{key}' is not defined.")
             if isinstance(loss_fn, torch.nn.CrossEntropyLoss):
                 loss = loss_fn(y_pred[key].permute(0, 2, 1), y_targ[key].long())
+            elif isinstance(loss_fn, torch.nn.CTCLoss):
+                if input_lens is None or target_lens is None:
+                    raise ValueError(
+                        "CTCLoss needs input and target lengths: set batch_train=True and put 'data_len' and "
+                        "'trigger_len' in the training message's attrs."
+                    )
+                # CTCLoss wants (T, N, C) log-probabilities.
+                log_probs = torch.nn.functional.log_softmax(y_pred[key], dim=-1).permute(1, 0, 2)
+                # Padded (N, S) targets. Flattening them would read the padding of one sequence as the
+                # start of the next: CTCLoss's 1-D form expects the targets concatenated without padding.
+                targets = y_targ[key]
+                if targets.ndim == 3 and targets.shape[-1] == 1:
+                    targets = targets.squeeze(-1)
+                loss = loss_fn(log_probs, targets.long(), input_lengths=input_lens, target_lengths=target_lens)
             else:
                 loss = loss_fn(y_pred[key], y_targ[key])
             weight = loss_weights.get(key, 1.0)
@@ -236,7 +269,26 @@ class RNNProcessor(
             loss_fns = {k: loss_fns for k in y_targ.keys()}
 
         with torch.set_grad_enabled(True):
-            if preserve_state:
+            if self.settings.batch_train:
+                input_lens = message.attrs.get("data_len")
+                target_lens = message.attrs.get("trigger_len")
+                if (input_lens is None or target_lens is None) and any(
+                    isinstance(fn, torch.nn.CTCLoss) for fn in loss_fns.values()
+                ):
+                    raise ValueError("CTCLoss needs 'data_len' and 'trigger_len' in the training message's attrs.")
+                if input_lens is None:
+                    ez.logger.warning(
+                        "batch_train=True but 'data_len' is not in the training message's attrs: "
+                        "every sequence is treated as full length, padding included."
+                    )
+                else:
+                    # pack_padded_sequence wants its lengths on the CPU.
+                    input_lens = torch.as_tensor(input_lens, dtype=torch.int64, device="cpu")
+                if target_lens is not None:
+                    target_lens = torch.as_tensor(target_lens, dtype=torch.int64, device="cpu")
+                self.reset_hidden(batch_size)
+                self._train_step(X, y_targ, loss_fns, input_lens=input_lens, target_lens=target_lens)
+            elif preserve_state:
                 self._train_step(X, y_targ, loss_fns)
             else:
                 for i in range(batch_size):
