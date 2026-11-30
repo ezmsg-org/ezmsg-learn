@@ -91,9 +91,10 @@ class LinearRegressorTransformer(
         )
         self.state.configs = ConfigChain(compute_config_id(self.state.template))
 
-    def _process(self, message: AxisArray) -> AxisArray:
+    def _process(self, message: AxisArray) -> AxisArray | None:
         if self.state.template is None:
-            return AxisArray(np.array([[]]), dims=["time", "ch"])
+            # Untrained: nothing to predict. A placeholder would carry none of the stream's metadata.
+            return None
         if message.data.shape[0]:
             preds = self.state.model.predict(message.data)
         else:

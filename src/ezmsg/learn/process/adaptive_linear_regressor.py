@@ -103,6 +103,24 @@ def _output_labels(message: AxisArray) -> list[typing.Hashable]:
     return _axis_labels(message.axes["ch"].data)
 
 
+def _is_fitted(model) -> bool:
+    """Whether ``model`` can predict. River models can as soon as they exist; sklearn's (built
+    unfitted in ``__init__`` unless loaded from a checkpoint) only once fitted."""
+    try:
+        from sklearn.base import BaseEstimator
+        from sklearn.exceptions import NotFittedError
+        from sklearn.utils.validation import check_is_fitted
+    except ImportError:
+        return True
+    if not isinstance(model, BaseEstimator):
+        return True
+    try:
+        check_is_fitted(model)
+    except NotFittedError:
+        return False
+    return True
+
+
 class AdaptiveLinearRegressorTransformer(
     BaseAdaptiveTransformer[
         AdaptiveLinearRegressorSettings,
@@ -223,8 +241,9 @@ class AdaptiveLinearRegressorTransformer(
         self.state.configs = None
 
     def _process(self, message: AxisArray) -> AxisArray | None:
-        if self.state.model is None:
-            return AxisArray(np.array([]), dims=[""])
+        if self.state.model is None or not _is_fitted(self.state.model):
+            # Untrained: nothing to predict. A placeholder would carry none of the stream's metadata.
+            return None
 
         xp = get_namespace(message.data)
 
