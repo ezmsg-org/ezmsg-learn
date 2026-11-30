@@ -3,7 +3,6 @@ import typing
 
 import ezmsg.core as ez
 import numpy as np
-import torch
 from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
@@ -12,10 +11,18 @@ from ezmsg.baseproc import (
     processor_state,
 )
 from ezmsg.baseproc.util.profile import profile_subpub
+from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
+from .._optional import missing_extra
+from ..util import with_fingerprint
 from .base import ModelInitMixin
+
+try:
+    import torch
+except ImportError as exc:
+    raise missing_extra("torch", __name__) from exc
 
 
 class TorchSimpleSettings(ez.Settings):
@@ -91,6 +98,8 @@ class TorchSimpleState:
     model: torch.nn.Module | None = None
     device: torch.device | None = None
     chan_ax: dict[str, AxisArray.CoordinateAxis] | None = None
+    configs: dict[str, ConfigChain] | None = None
+    """Per output head: derives its config_id from the input's and the head's channel axis."""
 
 
 class TorchModelState(TorchSimpleState):
@@ -192,6 +201,7 @@ class TorchProcessorMixin:
                         "ch": self._state.chan_ax[key],
                     },
                     key=key,
+                    config_id=self._state.configs[key].update(message.config_id),
                 )
                 for key, value in output.items()
             ]
@@ -205,8 +215,14 @@ class TorchProcessorMixin:
                     **message.axes,
                     "ch": self._state.chan_ax["output"],
                 },
+                config_id=self._state.configs["output"].update(message.config_id),
             )
         ]
+
+    def _hash_message(self, message: AxisArray) -> int:
+        # The model is built for the number of input channels. Input is cast to the settings' dtype and
+        # device, so neither the message's dtype nor its backend matters; nor do labels or key.
+        return message.data.shape[message.get_axis_idx("ch")]
 
     def _common_reset_state(self: P, message: AxisArray, model_kwargs: dict) -> None:
         n_input = message.data.shape[message.get_axis_idx("ch")]
@@ -233,16 +249,29 @@ class TorchProcessorMixin:
             checkpoint_path=self.settings.checkpoint_path,
             device=device,
         )
+        # A config file or checkpoint may fix the input size (_init_model merges it into model_kwargs):
+        # say so here rather than fail inside the model.
+        if model_kwargs["input_size"] != n_input:
+            raise ValueError(
+                f"Model expects {model_kwargs['input_size']} input features (from its config or checkpoint), "
+                f"but the input has {n_input}"
+            )
 
         self._state.model.eval()
 
         output_sizes = self._infer_output_sizes(self._state.model, n_input)
         self._state.chan_ax = {
-            head: AxisArray.CoordinateAxis(
-                data=np.array([f"{head}_ch{_}" for _ in range(size)]),
-                dims=["ch"],
+            head: with_fingerprint(
+                AxisArray.CoordinateAxis(
+                    data=np.array([f"{head}_ch{_}" for _ in range(size)]),
+                    dims=["ch"],
+                )
             )
             for head, size in output_sizes.items()
+        }
+        self._state.configs = {
+            head: ConfigChain(head, axis.fingerprint, self.settings.single_precision)
+            for head, axis in self._state.chan_ax.items()
         }
 
 
@@ -251,9 +280,16 @@ class TorchSimpleProcessor(
     TorchProcessorMixin,
     ModelInitMixin,
 ):
+    # The mixin follows the base class in the MRO, so its hash must be named here to take effect.
+    _hash_message = TorchProcessorMixin._hash_message
+
     def _reset_state(self, message: AxisArray) -> None:
         model_kwargs = dict(self.settings.model_kwargs or {})
         self._common_reset_state(message, model_kwargs)
+
+    def _reset_segment(self, message: AxisArray) -> None:
+        # The model is stateless across messages; a gap does not call for reloading it.
+        pass
 
     def _process(self, message: AxisArray) -> list[AxisArray]:
         """Process the input message and return the output messages."""
@@ -284,11 +320,18 @@ class TorchModelProcessor(
     TorchProcessorMixin,
     ModelInitMixin,
 ):
+    # The mixin follows the base class in the MRO, so its hash must be named here to take effect.
+    _hash_message = TorchProcessorMixin._hash_message
+
     def _reset_state(self, message: AxisArray) -> None:
         model_kwargs = dict(self.settings.model_kwargs or {})
         self._common_reset_state(message, model_kwargs)
         self._init_optimizer()
         self._validate_loss_keys(list(self._state.chan_ax.keys()))
+
+    def _reset_segment(self, message: AxisArray) -> None:
+        # All state is the (possibly trained) model and its optimizer; a gap does not invalidate them.
+        pass
 
     def _process(self, message: AxisArray) -> list[AxisArray]:
         return self._common_process(message)

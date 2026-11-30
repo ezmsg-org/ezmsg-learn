@@ -2,18 +2,23 @@ import typing
 
 import ezmsg.core as ez
 import numpy as np
-import torch
 from ezmsg.baseproc import BaseAdaptiveTransformer, BaseAdaptiveTransformerUnit
 from ezmsg.baseproc.util.profile import profile_subpub
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
+from .._optional import missing_extra
 from .base import ModelInitMixin
 from .torch import (
     TorchModelSettings,
     TorchModelState,
     TorchProcessorMixin,
 )
+
+try:
+    import torch
+except ImportError as exc:
+    raise missing_extra("torch", __name__) from exc
 
 
 class RNNSettings(TorchModelSettings):
@@ -52,6 +57,9 @@ class RNNProcessor(
     TorchProcessorMixin,
     ModelInitMixin,
 ):
+    # The mixin follows the base class in the MRO, so its hash must be named here to take effect.
+    _hash_message = TorchProcessorMixin._hash_message
+
     def _infer_output_sizes(self, model: torch.nn.Module, n_input: int) -> dict[str, int]:
         """Simple inference to get output channel size."""
         dummy_input = torch.zeros(1, 50, n_input, device=self._state.device)
@@ -71,6 +79,10 @@ class RNNProcessor(
 
         batch_size = 1 if message.data.ndim == 2 else message.data.shape[0]
         self.reset_hidden(batch_size)
+
+    def _reset_segment(self, message: AxisArray) -> None:
+        # Keep the (possibly trained) model; the hidden state describes samples before the gap.
+        self.reset_hidden(1 if message.data.ndim == 2 else message.data.shape[0])
 
     def _maybe_reset_state(self, message: AxisArray, batch_size: int) -> bool:
         preserve_state = self.settings.preserve_state_across_windows
@@ -108,6 +120,19 @@ class RNNProcessor(
         return preserve_state
 
     def _process(self, message: AxisArray) -> list[AxisArray]:
+        if 0 in message.data.shape:
+            # No samples (e.g. an end-of-stream marker): the RNN cannot run on an empty sequence.
+            dtype = np.float32 if self.settings.single_precision else np.float64
+            return [
+                replace(
+                    message,
+                    data=np.zeros((*message.data.shape[:-1], ax.data.shape[0]), dtype=dtype),
+                    axes={**message.axes, "ch": ax},
+                    key=key,
+                    config_id=self._state.configs[key].update(message.config_id),
+                )
+                for key, ax in self._state.chan_ax.items()
+            ]
         x = message.data
         if not isinstance(x, torch.Tensor):
             x = torch.tensor(
@@ -148,6 +173,7 @@ class RNNProcessor(
                 data=out,
                 axes={**message.axes, "ch": self._state.chan_ax[key]},
                 key=key,
+                config_id=self._state.configs[key].update(message.config_id),
             )
             for key, out in y_data.items()
         ]

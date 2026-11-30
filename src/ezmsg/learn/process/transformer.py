@@ -1,18 +1,24 @@
 import typing
 
 import ezmsg.core as ez
-import torch
+import numpy as np
 from ezmsg.baseproc import BaseAdaptiveTransformer, BaseAdaptiveTransformerUnit
 from ezmsg.baseproc.util.profile import profile_subpub
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
+from .._optional import missing_extra
 from .base import ModelInitMixin
 from .torch import (
     TorchModelSettings,
     TorchModelState,
     TorchProcessorMixin,
 )
+
+try:
+    import torch
+except ImportError as exc:
+    raise missing_extra("torch", __name__) from exc
 
 
 class TransformerSettings(TorchModelSettings):
@@ -54,6 +60,9 @@ class TransformerProcessor(
     TorchProcessorMixin,
     ModelInitMixin,
 ):
+    # The mixin follows the base class in the MRO, so its hash must be named here to take effect.
+    _hash_message = TorchProcessorMixin._hash_message
+
     @property
     def has_decoder(self) -> bool:
         return self.settings.model_kwargs.get("decoder_layers", 0) > 0
@@ -82,6 +91,10 @@ class TransformerProcessor(
             else list(self._state.chan_ax.keys())[0]
         )
 
+    def _reset_segment(self, message: AxisArray) -> None:
+        # Keep the (possibly trained) model; the decoder context describes samples before the gap.
+        self.reset_cache()
+
     def _process(self, message: AxisArray) -> list[AxisArray]:
         # If has_decoder is False, fallback to regular processing
         if not self.has_decoder:
@@ -91,6 +104,20 @@ class TransformerProcessor(
         x, _ = self._ensure_batched(x)
         if x.shape[0] > 1:
             raise ValueError("Autoregressive decoding only supports batch size 1.")
+        if x.shape[1] == 0:
+            # No samples (e.g. an end-of-stream marker): nothing to predict. Running the decoder anyway
+            # emitted a prediction and appended it to the context later steps decode from.
+            dtype = np.float32 if self.settings.single_precision else np.float64
+            return [
+                replace(
+                    message,
+                    data=np.zeros((0, ax.data.shape[0]), dtype=dtype),
+                    axes={**message.axes, "ch": ax},
+                    key=key,
+                    config_id=self._state.configs[key].update(message.config_id),
+                )
+                for key, ax in self._state.chan_ax.items()
+            ]
 
         with torch.no_grad():
             y_pred = self._state.model(x, tgt=self._state.tgt_cache)
@@ -112,6 +139,7 @@ class TransformerProcessor(
                     data=out.squeeze(0).cpu().numpy(),
                     axes={**message.axes, "ch": self._state.chan_ax[key]},
                     key=key,
+                    config_id=self._state.configs[key].update(message.config_id),
                 )
                 for key, out in y_pred.items()
             ]
@@ -121,6 +149,7 @@ class TransformerProcessor(
                     message,
                     data=y_pred.squeeze(0).cpu().numpy(),
                     axes={**message.axes, "ch": self._state.chan_ax["output"]},
+                    config_id=self._state.configs["output"].update(message.config_id),
                 )
             ]
 

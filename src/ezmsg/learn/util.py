@@ -1,12 +1,44 @@
+import math
 import typing
 from dataclasses import dataclass, field
 from enum import Enum
 
-import river.linear_model
-import sklearn.linear_model
 from ezmsg.util.messages.axisarray import AxisArray
 
+from ._optional import missing_extra
+
 # from sklearn.neural_network import MLPClassifier
+
+
+def with_fingerprint(axis: AxisArray.CoordinateAxis) -> AxisArray.CoordinateAxis:
+    """Compute *axis*'s fingerprint now, and return the axis.
+
+    Every stateful consumer reads the fingerprint of the coordinate axes that
+    describe a stream's configuration, and the value is cached on the instance
+    and pickled with it. Computing it where the axis is built pays the checksum
+    once, for everybody:
+
+    * In this process the axis object is reused for the life of the stream, so
+      one call covers every message and every consumer downstream of it.
+    * Across a process boundary it is better than that. Unpickling hands out a
+      *new* axis object per message, so a cold axis is re-checksummed by the
+      first consumer in every receiving process, on every message.
+
+    Apply it to axes that describe the stream -- channel labels, class labels,
+    lag labels -- not to per-message coordinates along the stream dimension,
+    whose fingerprint no consumer reads.
+    """
+    axis.fingerprint
+    return axis
+
+
+def feature_count(message: AxisArray, stream_dim: str) -> int:
+    """Features per sample: the product of the lengths of every dimension except *stream_dim*.
+
+    What a trained model is sized for, and so the core of the narrowed ``_hash_message``
+    of a class holding one. An empty message (no samples) gives the same count as a full one.
+    """
+    return math.prod(n for dim, n in zip(message.dims, message.data.shape) if dim != stream_dim)
 
 
 class RegressorType(str, Enum):
@@ -27,13 +59,44 @@ class StaticLinearRegressor(str, Enum):
     RIDGE = "ridge"
 
 
-ADAPTIVE_REGRESSORS = {
-    AdaptiveLinearRegressor.LINEAR: river.linear_model.LinearRegression,
-    AdaptiveLinearRegressor.LOGISTIC: river.linear_model.LogisticRegression,
-    AdaptiveLinearRegressor.SGD: sklearn.linear_model.SGDRegressor,
-    AdaptiveLinearRegressor.PAR: sklearn.linear_model.PassiveAggressiveRegressor,
-    # AdaptiveLinearRegressor.MLP: MLPClassifier,
-}
+# The registries below are built on demand so that the enums and
+# :class:`ClassifierMessage` -- which need nothing beyond ezmsg -- stay importable
+# without the ``sklearn`` extra installed.
+def _adaptive_regressors() -> dict:
+    try:
+        import river.linear_model
+        import sklearn.linear_model
+    except ImportError as exc:
+        raise missing_extra("sklearn", __name__) from exc
+
+    return {
+        AdaptiveLinearRegressor.LINEAR: river.linear_model.LinearRegression,
+        AdaptiveLinearRegressor.LOGISTIC: river.linear_model.LogisticRegression,
+        AdaptiveLinearRegressor.SGD: sklearn.linear_model.SGDRegressor,
+        AdaptiveLinearRegressor.PAR: sklearn.linear_model.PassiveAggressiveRegressor,
+        # AdaptiveLinearRegressor.MLP: MLPClassifier,
+    }
+
+
+def _static_regressors() -> dict:
+    try:
+        import sklearn.linear_model
+    except ImportError as exc:
+        raise missing_extra("sklearn", __name__) from exc
+
+    return {
+        StaticLinearRegressor.LINEAR: sklearn.linear_model.LinearRegression,
+        StaticLinearRegressor.RIDGE: sklearn.linear_model.Ridge,
+    }
+
+
+def __getattr__(name: str) -> dict:
+    """Resolve the ``*_REGRESSORS`` registries lazily (:pep:`562`)."""
+    if name == "ADAPTIVE_REGRESSORS":
+        return _adaptive_regressors()
+    if name == "STATIC_REGRESSORS":
+        return _static_regressors()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Function to get a regressor by type and name
@@ -47,19 +110,13 @@ def get_regressor(
     if regressor_type == RegressorType.ADAPTIVE:
         if isinstance(regressor_name, str):
             regressor_name = AdaptiveLinearRegressor(regressor_name)
-        return ADAPTIVE_REGRESSORS[regressor_name]
+        return _adaptive_regressors()[regressor_name]
     elif regressor_type == RegressorType.STATIC:
         if isinstance(regressor_name, str):
             regressor_name = StaticLinearRegressor(regressor_name)
-        return STATIC_REGRESSORS[regressor_name]
+        return _static_regressors()[regressor_name]
     else:
         raise ValueError(f"Unknown regressor type: {regressor_type}")
-
-
-STATIC_REGRESSORS = {
-    StaticLinearRegressor.LINEAR: sklearn.linear_model.LinearRegression,
-    StaticLinearRegressor.RIDGE: sklearn.linear_model.Ridge,
-}
 
 
 @dataclass

@@ -16,27 +16,59 @@ from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformerUnit,
     processor_state,
+    resolve_configured_stream_dim,
+    warn_axis_deprecated,
 )
+from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
 
-from ..util import ClassifierMessage
+from .._optional import missing_extra
+from ..util import ClassifierMessage, feature_count, with_fingerprint
+
+try:
+    from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
+except ImportError as exc:
+    raise missing_extra("sklearn", __name__) from exc
 
 
 class SLDASettings(ez.Settings):
     settings_path: str
-    axis: str = "time"
+
+    axis: str | None = None
+    """.. deprecated:: 1.6
+        Scheduled for removal in 2.0. The samples this classifies accumulate
+        along one dimension, and the cached output template is keyed to it;
+        that dimension now comes from
+        :attr:`~ezmsg.util.messages.axisarray.AxisArray.stream_dim`."""
+
+    def __post_init__(self) -> None:
+        warn_axis_deprecated(self, package="ezmsg-learn", removal="2.0")
 
 
 @processor_state
 class SLDAState:
+    axis: str = ""
+    """The resolved stream dimension, fixed at reset so every later use agrees."""
+
     lda: LDA
     out_template: typing.Optional[ClassifierMessage] = None
+    configs: ConfigChain | None = None
+    """Derives the output's config_id from the input's and the classes."""
 
 
 class SLDATransformer(BaseStatefulTransformer[SLDASettings, AxisArray, ClassifierMessage, SLDAState]):
+    def _reset_segment(self, message: AxisArray) -> None:
+        # Nothing here depends on continuity: the classifier is loaded from file.
+        pass
+
+    def _hash_message(self, message: AxisArray) -> int:
+        # The classifier is sized to the features per sample, counted across the dim samples run along.
+        axis = resolve_configured_stream_dim(self, message, self.settings.axis, legacy_default="time")
+        return hash((axis, feature_count(message, axis)))
+
     def _reset_state(self, message: AxisArray) -> None:
+        self.state.axis = resolve_configured_stream_dim(self, message, self.settings.axis, legacy_default="time")
         if self.settings.settings_path[-4:] == ".mat":
             # Expects a very specific format from a specific project. Not for general use.
             import scipy.io as sio
@@ -66,28 +98,43 @@ class SLDATransformer(BaseStatefulTransformer[SLDASettings, AxisArray, Classifie
 
             with open(self.settings.settings_path, "rb") as f:
                 self.state.lda = pickle.load(f)
+            expected, n_features = self.state.lda.coef_.shape[-1], feature_count(message, self.state.axis)
+            if expected != n_features:
+                raise ValueError(
+                    f"LDA from {self.settings.settings_path} expects {expected} features, got {n_features}"
+                )
 
         # Create template ClassifierMessage using lda.classes_
         out_labels = self.state.lda.classes_.tolist()
         zero_shape = (0, len(out_labels))
         self.state.out_template = ClassifierMessage(
             data=np.zeros(zero_shape, dtype=message.data.dtype),
-            dims=[self.settings.axis, "classes"],
+            dims=[self.state.axis, "classes"],
             axes={
-                self.settings.axis: message.axes[self.settings.axis],
-                "classes": AxisArray.CoordinateAxis(data=np.array(out_labels), dims=["classes"]),
+                self.state.axis: message.axes[self.state.axis],
+                "classes": with_fingerprint(AxisArray.CoordinateAxis(data=np.array(out_labels), dims=["classes"])),
             },
             labels=out_labels,
             key=message.key,
+            stream_dim=self.state.axis,
+        )
+        self.state.configs = ConfigChain(
+            tuple(self.state.out_template.dims), self.state.out_template.axes["classes"].fingerprint
         )
 
     def _process(self, message: AxisArray) -> ClassifierMessage:
         xp = get_namespace(message.data)
-        samp_ax_idx = message.dims.index(self.settings.axis)
+        samp_ax_idx = message.dims.index(self.state.axis)
 
         # Move sample axis to front
         perm = (samp_ax_idx,) + tuple(i for i in range(message.data.ndim) if i != samp_ax_idx)
         X = xp.permute_dims(message.data, perm)
+        # Key and stream axis come from the message: a change in either does not reset the template.
+        stamp = {
+            "segment": message.segment,
+            "config_id": self.state.configs.update(message.config_id),
+            "key": message.key,
+        }
 
         if X.shape[0]:
             if isinstance(self.settings.settings_path, str) and self.settings.settings_path[-4:] == ".mat":
@@ -106,20 +153,14 @@ class SLDATransformer(BaseStatefulTransformer[SLDASettings, AxisArray, Classifie
                 X_np = X_np.reshape(X_np.shape[0], -1)
                 pred_probas = self.state.lda.predict_proba(X_np)
 
-            update_ax = self.state.out_template.axes[self.settings.axis]
-            update_ax.offset = message.axes[self.settings.axis].offset
-
             return replace(
                 self.state.out_template,
                 data=pred_probas,
-                axes={
-                    **self.state.out_template.axes,
-                    # `replace` will copy the minimal set of fields
-                    self.settings.axis: replace(update_ax, offset=update_ax.offset),
-                },
+                axes={**self.state.out_template.axes, self.state.axis: message.axes[self.state.axis]},
+                **stamp,
             )
         else:
-            return self.state.out_template
+            return replace(self.state.out_template, **stamp)
 
 
 class SLDA(BaseTransformerUnit[SLDASettings, AxisArray, ClassifierMessage, SLDATransformer]):

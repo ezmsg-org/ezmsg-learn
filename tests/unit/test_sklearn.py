@@ -225,3 +225,142 @@ def test_hmmlearn_gaussianhmm_predict(input_axisarray):
     assert output.data.shape[0] == input_axisarray.data.shape[0]
     assert output.data.ndim == 2
     assert output.data.shape[1] == 1
+
+
+@pytest.fixture
+def labels_two_class():
+    return np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
+
+
+@pytest.mark.parametrize(
+    "model_class",
+    [
+        "sklearn.discriminant_analysis.LinearDiscriminantAnalysis",
+        "sklearn.linear_model.LogisticRegression",
+    ],
+)
+def test_predict_proba_output(model_class, input_axisarray, labels_two_class):
+    proc = SklearnModelProcessor(model_class=model_class, predict_method="predict_proba")
+    proc._reset_state(input_axisarray)
+    proc.fit(input_axisarray.data, labels_two_class)
+
+    output = proc._process(input_axisarray)
+
+    n_classes = len(np.unique(labels_two_class))
+    assert output.data.shape == (input_axisarray.data.shape[0], n_classes)
+    assert np.all(output.data >= 0.0)
+    np.testing.assert_allclose(output.data.sum(axis=1), 1.0, rtol=1e-6, atol=1e-6)
+    # Output ch axis is relabeled to the model's classes_.
+    np.testing.assert_array_equal(output.axes["ch"].data, proc._state.model.classes_)
+
+
+def test_predict_proba_partial_fit_classifier(input_axisarray, labels_two_class):
+    proc = SklearnModelProcessor(
+        model_class="sklearn.linear_model.SGDClassifier",
+        model_kwargs={"loss": "log_loss"},
+        partial_fit_classes=np.array([0, 1]),
+        predict_method="predict_proba",
+    )
+    proc._reset_state(input_axisarray)
+    sample_msg = replace(
+        input_axisarray,
+        attrs={**input_axisarray.attrs, "trigger": SampleTriggerMessage(timestamp=0.0, value=labels_two_class)},
+    )
+    proc.partial_fit(sample_msg)
+
+    output = proc._process(input_axisarray)
+    assert output.data.shape == (input_axisarray.data.shape[0], 2)
+    np.testing.assert_allclose(output.data.sum(axis=1), 1.0, rtol=1e-6, atol=1e-6)
+
+
+def test_predict_method_default_unchanged(input_axisarray, labels_two_class):
+    # Default predict_method must match an explicit predict_method="predict".
+    proc_default = SklearnModelProcessor(model_class="sklearn.linear_model.LogisticRegression")
+    proc_default._reset_state(input_axisarray)
+    proc_default.fit(input_axisarray.data, labels_two_class)
+
+    proc_explicit = SklearnModelProcessor(
+        model_class="sklearn.linear_model.LogisticRegression", predict_method="predict"
+    )
+    proc_explicit._reset_state(input_axisarray)
+    proc_explicit.fit(input_axisarray.data, labels_two_class)
+
+    out_default = proc_default._process(input_axisarray)
+    out_explicit = proc_explicit._process(input_axisarray)
+    np.testing.assert_array_equal(out_default.data, out_explicit.data)
+    assert out_default.data.shape == (input_axisarray.data.shape[0], 1)
+
+
+def test_predict_proba_unsupported_model_raises(input_axisarray, labels_regression):
+    proc = SklearnModelProcessor(model_class="sklearn.linear_model.Ridge", predict_method="predict_proba")
+    proc._reset_state(input_axisarray)
+    proc.fit(input_axisarray.data, labels_regression)
+    with pytest.raises(NotImplementedError, match="predict_proba"):
+        proc._process(input_axisarray)
+
+
+def test_fit_before_first_call_is_kept(input_axisarray):
+    # The first __call__ must not throw away a model trained before it.
+    X = input_axisarray.data
+    y = X @ np.array([1.0, -2.0, 3.0, 0.5])
+    proc = SklearnModelProcessor(model_class="sklearn.linear_model.LinearRegression")
+    proc.fit(X, y)
+    out = proc(input_axisarray)
+    np.testing.assert_allclose(out.data[:, 0], y, atol=1e-8)
+
+
+def test_partial_fit_before_first_call_is_kept(input_axisarray, labels_regression):
+    proc = SklearnModelProcessor(model_class="sklearn.linear_model.SGDRegressor")
+    proc.partial_fit(
+        replace(input_axisarray, attrs={"trigger": SampleTriggerMessage(timestamp=0.0, value=labels_regression)})
+    )
+    model = proc.state.model
+    expected = model.predict(input_axisarray.data)
+    out = proc(input_axisarray)
+    assert proc.state.model is model
+    np.testing.assert_allclose(out.data[:, 0], expected)
+
+
+def test_feature_count_change_rebuilds_model_and_channels(input_axisarray, labels_two_class):
+    proc = SklearnModelProcessor(model_class="sklearn.linear_model.LogisticRegression", predict_method="predict_proba")
+    proc.fit(input_axisarray.data, labels_two_class)
+    assert proc(input_axisarray).data.shape == (10, 2)
+    model = proc.state.model
+
+    # After the reset the output channel axis follows the new model (3 classes), not the old one.
+    wider = AxisArray(
+        data=np.random.randn(10, 6),
+        dims=["time", "ch"],
+        axes={**input_axisarray.axes, "ch": AxisArray.CoordinateAxis(data=np.arange(6), dims=["ch"])},
+    )
+    proc.fit(wider.data, np.arange(10) % 3)
+    assert proc.state.model is not model
+    assert proc.state.model.n_features_in_ == 6
+    out = proc(wider)
+    assert out.data.shape == (10, 3)
+    np.testing.assert_array_equal(out.axes["ch"].data, [0, 1, 2])
+
+
+def test_river_predict_proba_labels_are_the_classes():
+    """#17: River probabilities were labelled 0..n-1, though River orders columns by first-seen class."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((200, 3))
+    y = np.where(X[:, 0] > 0, "right", "left")
+    msg = AxisArray(
+        X,
+        dims=["time", "ch"],
+        axes={
+            "time": AxisArray.TimeAxis(fs=10.0),
+            "ch": AxisArray.CoordinateAxis(data=np.array(["a", "b", "c"]), dims=["ch"]),
+        },
+    )
+    proc = SklearnModelProcessor(model_class="river.naive_bayes.GaussianNB", predict_method="predict_proba")
+    proc.fit(X, y)
+
+    for _ in range(2):  # the second call reuses the labels fixed by the first
+        out = proc(msg)
+        labels = list(out.axes["ch"].data)
+        assert sorted(labels) == ["left", "right"]
+        p_right = out.data[:, labels.index("right")]
+        assert p_right[X[:, 0] > 0].mean() > 0.7
+        assert p_right[X[:, 0] < 0].mean() < 0.3

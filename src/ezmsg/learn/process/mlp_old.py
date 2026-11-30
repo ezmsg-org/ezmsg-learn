@@ -2,17 +2,24 @@ import typing
 
 import ezmsg.core as ez
 import numpy as np
-import torch
-import torch.nn
 from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
     processor_state,
 )
+from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
+from .._optional import missing_extra
 from ..model.mlp_old import MLP
+from ..util import with_fingerprint
+
+try:
+    import torch
+    import torch.nn
+except ImportError as exc:
+    raise missing_extra("torch", __name__) from exc
 
 
 class MLPSettings(ez.Settings):
@@ -57,14 +64,18 @@ class MLPState:
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
     template: AxisArray | None = None
     device: object | None = None
+    configs: ConfigChain | None = None
+    """Derives the output's config_id from the input's and the output channel axis."""
 
 
 class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, MLPState]):
+    def _reset_segment(self, message: AxisArray) -> None:
+        # All state is the (possibly trained) model and its optimizer; a gap does not invalidate them.
+        pass
+
     def _hash_message(self, message: AxisArray) -> int:
-        hash_items = (message.key,)
-        if "ch" in message.dims:
-            hash_items += (message.data.shape[message.get_axis_idx("ch")],)
-        return hash(hash_items)
+        # The model is built for the number of input channels; input is cast to the settings' dtype.
+        return message.data.shape[message.get_axis_idx("ch")]
 
     def _reset_state(self, message: AxisArray) -> None:
         # Create the model
@@ -113,9 +124,10 @@ class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, ML
 
         # Create the output channel axis for reuse in each output.
         n_output_channels = self.settings.hidden_channels[-1]
-        self._state.chan_ax = AxisArray.CoordinateAxis(
-            data=np.array([f"ch{_}" for _ in range(n_output_channels)]), dims=["ch"]
+        self._state.chan_ax = with_fingerprint(
+            AxisArray.CoordinateAxis(data=np.array([f"ch{_}" for _ in range(n_output_channels)]), dims=["ch"])
         )
+        self._state.configs = ConfigChain(self._state.chan_ax.fingerprint, self.settings.single_precision)
 
     def save_checkpoint(self, path: str) -> None:
         """Save the current model state to a checkpoint file.
@@ -173,6 +185,7 @@ class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, ML
                 **message.axes,
                 "ch": self.state.chan_ax,
             },
+            config_id=self.state.configs.update(message.config_id),
         )
 
 

@@ -7,6 +7,7 @@
     is stacked via ``xp.stack``.
 """
 
+import math
 import pickle
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from ezmsg.baseproc import (
     processor_state,
 )
 from ezmsg.sigproc.util.array import array_device, xp_create
+from ezmsg.sigproc.util.segment import ConfigJoin
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
@@ -60,6 +62,9 @@ class RefitKalmanFilterState:
 
     P: object | None = None  # Array API; namespace matches source data.
     """Current state covariance matrix (n_states x n_states)."""
+
+    configs: ConfigJoin | None = None
+    """Derives the output's config_id from the input's and the state dimension."""
 
     buffer_neural: list | None = None
     """Buffer for storing neural activity data for refitting."""
@@ -240,6 +245,22 @@ class RefitKalmanFilterProcessor(
         if self._state.model.A_state_transition_matrix is not None:
             state_dim = self._state.model.A_state_transition_matrix.shape[0]
 
+        H = self._state.model.H_observation_matrix
+        if message is not None and H is not None and H.shape[0] != math.prod(message.data.shape[1:]):
+            # The observation model cannot be rebuilt for other features without refitting.
+            raise ValueError(
+                f"Kalman model expects {H.shape[0]} measurement features, but got {math.prod(message.data.shape[1:])}"
+            )
+
+        self._reset_trajectory(message, state_dim)
+
+        self._state.buffer_neural = []
+        self._state.buffer_state = []
+        self._state.buffer_cursor_positions = []
+        self._state.buffer_target_positions = []
+        self._state.buffer_hold_flags = []
+
+    def _reset_trajectory(self, message: AxisArray | None, state_dim: int) -> None:
         # Derive xp/dev from message data when available; default to numpy.
         if message is not None:
             xp = get_namespace(message.data)
@@ -250,11 +271,18 @@ class RefitKalmanFilterProcessor(
         self._state.x = xp_create(xp.zeros, (state_dim,), dtype=xp.float64, device=dev)
         self._state.P = xp_create(xp.eye, state_dim, dtype=xp.float64, device=dev)
 
-        self._state.buffer_neural = []
-        self._state.buffer_state = []
-        self._state.buffer_cursor_positions = []
-        self._state.buffer_target_positions = []
-        self._state.buffer_hold_flags = []
+    def _reset_segment(self, message: AxisArray) -> None:
+        # A gap breaks the trajectory, not the model or the logged training pairs: restart x and P only.
+        model = self._state.model
+        self._reset_trajectory(message, model.A_state_transition_matrix.shape[0])
+        if model.is_fitted and not model.steady_state:
+            # Without a steady-state gain the model carries the trajectory's covariance and gain itself.
+            model._compute_gain()
+
+    def _hash_message(self, message: AxisArray) -> int:
+        # Measurement features per sample (the observation model is sized to them; samples run along
+        # axis 0, as _process reads them), and the array backend, because x and P live in it.
+        return hash((math.prod(message.data.shape[1:]), type(message.data).__module__.partition(".")[0]))
 
     def _process(self, message: AxisArray) -> AxisArray:
         """
@@ -284,6 +312,8 @@ class RefitKalmanFilterProcessor(
         state_dim = self._state.model.A_state_transition_matrix.shape[0]
         if self._state.x is None:
             self._state.x = xp_create(xp.zeros, (state_dim,), dtype=xp.float64, device=dev)
+        if self._state.configs is None:
+            self._state.configs = ConfigJoin()
 
         filtered_data = xp_create(
             xp.zeros,
@@ -310,6 +340,7 @@ class RefitKalmanFilterProcessor(
             data=filtered_data,
             dims=["time", "state"],
             key=f"{message.key}_filtered" if hasattr(message, "key") else "filtered",
+            config_id=self._state.configs.update(message.config_id, own=("state", state_dim)),
         )
 
     def partial_fit(self, message: AxisArray) -> None:

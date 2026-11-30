@@ -1,3 +1,4 @@
+import math
 import typing
 
 import ezmsg.core as ez
@@ -5,14 +6,22 @@ import numpy as np
 from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
+    is_sample_message,
     processor_state,
+    resolve_stream_dim,
 )
+from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
-from sklearn.exceptions import NotFittedError
-from sklearn.linear_model import SGDClassifier
 
-from ..util import ClassifierMessage
+from .._optional import missing_extra
+from ..util import ClassifierMessage, feature_count
+
+try:
+    from sklearn.exceptions import NotFittedError
+    from sklearn.linear_model import SGDClassifier
+except ImportError as exc:
+    raise missing_extra("sklearn", __name__) from exc
 
 
 class SGDDecoderSettings(ez.Settings):
@@ -27,9 +36,16 @@ class SGDDecoderSettings(ez.Settings):
 class SGDDecoderState:
     model: typing.Any = None
     b_first_train: bool = True
+    configs: ConfigChain | None = None
+    """Derives the output's config_id from the input's and the model's labels."""
 
 
 class SGDDecoderTransformer(BaseAdaptiveTransformer[SGDDecoderSettings, AxisArray, ClassifierMessage, SGDDecoderState]):
+    STREAMING_DIMS = ("win", "time")
+    """This decoder is fed windows, so a producer that declares no ``stream_dim``
+    is accumulating along ``win`` rather than ``time``. The base default would
+    guess ``time`` and flatten the windows into the feature vector."""
+
     """
     SGD-based online classifier.
 
@@ -59,37 +75,67 @@ class SGDDecoderTransformer(BaseAdaptiveTransformer[SGDDecoderSettings, AxisArra
             )
         return model
 
+    def _hash_message(self, message: AxisArray) -> int:
+        """The number of features per sample: the only thing the model depends on.
+
+        Training samples arrive as `(time, ch, freq)`, one sample per message, and
+        inference windows as `(win, time, ch, freq)`, a stack of samples along the
+        stream dimension. Any hash that read the layout would differ between the two
+        and make every alternation throw the fitted model away. Counted per sample,
+        both give `time * ch * freq`, so only a real change in the feature count
+        rebuilds the model (`_refreshed_model()` below).
+        """
+        if is_sample_message(message):
+            return math.prod(message.data.shape)
+        return feature_count(message, resolve_stream_dim(message, self.STREAMING_DIMS))
+
     def _reset_state(self, message: AxisArray) -> None:
         self._state.model = self._refreshed_model()
+        self._state.b_first_train = True
+        self._state.configs = ConfigChain("labels", tuple(self._state.model.class_weight or ()))
+
+    def _reset_segment(self, message: AxisArray) -> None:
+        # All state is the trained model, which a gap in the data does not invalidate.
+        pass
 
     def _process(self, message: AxisArray) -> ClassifierMessage | None:
-        if self._state.model is None or not message.data.size:
+        if self._state.model is None:
             return None
         if np.any(np.isnan(message.data)):
             return None
-        try:
-            X = message.data.reshape((message.data.shape[0], -1))
-            result = self._state.model._predict_proba_lr(X)
-        except NotFittedError:
-            return None
+        chunk = resolve_stream_dim(message, self.STREAMING_DIMS)
+        chunk_idx = message.get_axis_idx(chunk)
+        labels = list(self._state.model.class_weight.keys())
+        if message.data.shape[chunk_idx] == 0:
+            # No samples (e.g. an end-of-stream marker): pass on an empty output.
+            result = np.zeros((0, len(labels)))
+        else:
+            try:
+                data = message.data if chunk_idx == 0 else np.moveaxis(message.data, chunk_idx, 0)
+                X = data.reshape((data.shape[0], -1))
+                result = self._state.model._predict_proba_lr(X)
+            except NotFittedError:
+                return None
         out_axes = {}
-        if message.dims[0] in message.axes:
-            out_axes[message.dims[0]] = replace(
-                message.axes[message.dims[0]],
-                offset=message.axes[message.dims[0]].offset,
+        if chunk in message.axes:
+            out_axes[chunk] = replace(
+                message.axes[chunk],
+                offset=message.axes[chunk].offset,
             )
         return ClassifierMessage(
             data=result,
-            dims=message.dims[:1] + ["labels"],
+            dims=[chunk, "labels"],
             axes=out_axes,
-            labels=list(self._state.model.class_weight.keys()),
+            labels=labels,
             key=message.key,
+            stream_dim=chunk,
+            segment=message.segment,
+            config_id=self._state.configs.update(message.config_id),
         )
 
     def partial_fit(self, message: AxisArray) -> None:
-        if self._hash != 0:
-            self._reset_state(message)
-            self._hash = 0
+        # Reset on a new feature count, exactly as for a signal message.
+        self._prepare_state(message)
 
         if np.any(np.isnan(message.data)):
             return

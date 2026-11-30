@@ -13,19 +13,25 @@ from dataclasses import field
 
 import ezmsg.core as ez
 import numpy as np
-import pandas as pd
-import river.linear_model
-import river.optim
-import sklearn.base
 from array_api_compat import get_namespace, is_numpy_array
 from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
     processor_state,
 )
-from ezmsg.util.messages.axisarray import AxisArray, replace
+from ezmsg.sigproc.util.segment import ConfigChain
+from ezmsg.util.messages.axisarray import AxisArray, compute_config_id, replace
 
-from ..util import AdaptiveLinearRegressor, RegressorType, get_regressor
+from .._optional import missing_extra
+from ..util import AdaptiveLinearRegressor, RegressorType, get_regressor, with_fingerprint
+
+try:
+    import pandas as pd
+    import river.linear_model
+    import river.optim
+    import sklearn.base
+except ImportError as exc:
+    raise missing_extra("sklearn", __name__) from exc
 
 
 class AdaptiveLinearRegressorSettings(ez.Settings):
@@ -43,6 +49,8 @@ class AdaptiveLinearRegressorState:
         | sklearn.base.RegressorMixin
         | None
     ) = None
+    configs: ConfigChain | None = None
+    """Derives the output's config_id from the input's and ``template``; None when ``template`` changes."""
 
 
 def _normalize_axis_label(label):
@@ -81,7 +89,7 @@ def _prediction_template_from_signal(message: AxisArray, output_labels: list[typ
         dims=["time", "ch"],
         axes={
             "time": replace(message.axes["time"], offset=message.axes["time"].offset),
-            "ch": AxisArray.CoordinateAxis(data=np.asarray(output_labels), dims=["ch"]),
+            "ch": with_fingerprint(AxisArray.CoordinateAxis(data=np.asarray(output_labels), dims=["ch"])),
         },
         key=message.key + "_pred",
     )
@@ -93,6 +101,24 @@ def _output_labels(message: AxisArray) -> list[typing.Hashable]:
         width = data.shape[-1] if data.ndim > 1 else 1
         return [f"ch{idx}" for idx in range(width)]
     return _axis_labels(message.axes["ch"].data)
+
+
+def _is_fitted(model) -> bool:
+    """Whether ``model`` can predict. River models can as soon as they exist; sklearn's (built
+    unfitted in ``__init__`` unless loaded from a checkpoint) only once fitted."""
+    try:
+        from sklearn.base import BaseEstimator
+        from sklearn.exceptions import NotFittedError
+        from sklearn.utils.validation import check_is_fitted
+    except ImportError:
+        return True
+    if not isinstance(model, BaseEstimator):
+        return True
+    try:
+        check_is_fitted(model)
+    except NotFittedError:
+        return False
+    return True
 
 
 class AdaptiveLinearRegressorTransformer(
@@ -143,8 +169,15 @@ class AdaptiveLinearRegressorTransformer(
             self.state.model = self._regressor_klass(**self.settings.model_kwargs)
 
     def _hash_message(self, message: AxisArray) -> int:
-        # So far, nothing to reset so hash can be constant.
-        return -1
+        # Nothing to reset -- `.model` is built in __init__ and `.template` is
+        # updated in partial_fit -- so a constant is both correct and the
+        # cheapest possible hash. Zero rather than -1: -1 is the sentinel
+        # `_hash` starts at and that `_request_reset()` writes, so returning it
+        # made an explicitly requested reset compare equal and be swallowed.
+        # ponytail: a feature-count change is not caught (sklearn models then raise on predict). A
+        # feature-count hash is impossible while SampleAdaptRegressor trains this on raw (time, ch)
+        # samples and predicts on wider flattened lag windows; revisit if that collection is redesigned.
+        return 0
 
     def _reset_state(self, message: AxisArray) -> None:
         # So far, there is nothing to reset.
@@ -205,10 +238,12 @@ class AdaptiveLinearRegressorTransformer(
             self.state.model.partial_fit(X_np, message.attrs["trigger"].value.data)
 
         self.state.template = _prediction_template(message.attrs["trigger"].value)
+        self.state.configs = None
 
     def _process(self, message: AxisArray) -> AxisArray | None:
-        if self.state.model is None:
-            return AxisArray(np.array([]), dims=[""])
+        if self.state.model is None or not _is_fitted(self.state.model):
+            # Untrained: nothing to predict. A placeholder would carry none of the stream's metadata.
+            return None
 
         xp = get_namespace(message.data)
 
@@ -241,12 +276,17 @@ class AdaptiveLinearRegressorTransformer(
             else:
                 # sklearn path: needs numpy
                 data_np = np.asarray(message.data) if not is_numpy_array(message.data) else message.data
-                preds = self.state.model.predict(data_np)
-            preds = preds.reshape((len(preds), -1))
+                # sklearn will not predict for no samples (e.g. an end-of-stream marker); its regressors are 1-D.
+                preds = self.state.model.predict(data_np) if len(data_np) else np.zeros((0,))
+            if preds.ndim == 1:
+                preds = preds[:, None]
             template = self.state.template
             if template is None:
                 template = _prediction_template_from_signal(message, self._prediction_labels(preds.shape[1]))
                 self.state.template = template
+                self.state.configs = None
+            if self.state.configs is None:
+                self.state.configs = ConfigChain(compute_config_id(template))
             return replace(
                 template,
                 data=preds,
@@ -254,6 +294,9 @@ class AdaptiveLinearRegressorTransformer(
                     **template.axes,
                     "time": message.axes["time"],
                 },
+                stream_dim="time",
+                segment=message.segment,
+                config_id=self.state.configs.update(message.config_id),
             )
 
 

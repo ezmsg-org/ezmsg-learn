@@ -322,3 +322,19 @@ def test_invalid_autoregressive_head_raises(simple_message):
         match="Autoregressive head 'my_output_head' not found",
     ):
         proc(simple_message)
+
+
+def test_autoregressive_empty_message_predicts_nothing(simple_message):
+    """#34: an empty message produced a 1-sample prediction and appended it to the decoder's context."""
+    proc = TransformerProcessor(
+        single_precision=True,
+        device="cpu",
+        model_kwargs={"hidden_size": 8, "encoder_layers": 1, "decoder_layers": 1, "output_size": 2},
+    )
+    first = proc(simple_message)
+    cache = proc.state.tgt_cache.clone()
+
+    out = proc(replace(simple_message, data=simple_message.data[:0]))
+    assert [o.key for o in out] == [o.key for o in first]
+    assert all(o.data.shape == (0, f.data.shape[1]) for o, f in zip(out, first))
+    assert torch.equal(proc.state.tgt_cache, cache)

@@ -49,3 +49,9 @@ def test_linear_regressor(model_type: str):
     tss = ((samp_trig.value.data - samp_trig.value.data.mean()) ** 2).sum()
     rsq = 1 - rss / tss
     assert rsq > 0.99
+
+
+def test_linear_regressor_emits_nothing_before_training():
+    """#33: an untrained regressor returned a bare placeholder message instead of nothing."""
+    sig = AxisArray(np.zeros((10, 3)), dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0)})
+    assert LinearRegressorTransformer(model_type="ridge")(sig) is None

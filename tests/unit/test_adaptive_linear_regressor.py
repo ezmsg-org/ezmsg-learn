@@ -1,9 +1,8 @@
 import numpy as np
 import pytest
 import sklearn.linear_model
-from ezmsg.sigproc.window import WindowTransformer
-from ezmsg.sigproc.window import WindowSettings
 from ezmsg.baseproc import SampleTriggerMessage
+from ezmsg.sigproc.window import WindowSettings, WindowTransformer
 from ezmsg.util.messages.axisarray import AxisArray, replace
 
 from ezmsg.learn.process.adaptive_linear_regressor import AdaptiveLinearRegressorTransformer
@@ -149,3 +148,10 @@ def test_adaptive_linear_regressor_predicts_from_windowed_flattened_checkpoint(t
     assert isinstance(preds, AxisArray)
     assert preds.dims == ["time", "ch"]
     assert preds.data.shape == (len(X) - win_len + 1, 1)
+
+
+@pytest.mark.parametrize("model_type", ["linear", "sgd"])
+def test_adaptive_linear_regressor_emits_nothing_before_training(model_type: str):
+    """#33: an untrained regressor returned a bare placeholder message instead of nothing."""
+    _, signal = _make_signal()
+    assert AdaptiveLinearRegressorTransformer(model_type=model_type)(signal) is None
