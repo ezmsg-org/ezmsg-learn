@@ -80,7 +80,7 @@ class SLDATransformer(BaseStatefulTransformer[SLDASettings, AxisArray, Classifie
             # Create weights and use zeros for channels we do not keep.
             channels = matlab_sLDA["channels"] - 4
             channels -= channels[0]  # Offsets are wrong somehow.
-            n_channels = message.data.shape[message.dims.index("ch")]
+            n_channels = feature_count(message, self.state.axis)
             valid_indices = [ch for ch in channels if ch < n_channels]
             full_weights = np.zeros(n_channels)
             full_weights[valid_indices] = temp_weights[: len(valid_indices)]

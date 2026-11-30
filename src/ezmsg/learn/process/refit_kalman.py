@@ -18,6 +18,7 @@ from ezmsg.baseproc import (
     BaseAdaptiveTransformer,
     BaseAdaptiveTransformerUnit,
     processor_state,
+    resolve_stream_dim,
 )
 from ezmsg.sigproc.util.array import array_device, xp_create
 from ezmsg.sigproc.util.segment import ConfigJoin
@@ -338,7 +339,7 @@ class RefitKalmanFilterProcessor(
         return replace(
             message,
             data=filtered_data,
-            dims=["time", "state"],
+            dims=[resolve_stream_dim(message, self.STREAMING_DIMS), "state"],
             key=f"{message.key}_filtered" if hasattr(message, "key") else "filtered",
             config_id=self._state.configs.update(message.config_id, own=("state", state_dim)),
         )

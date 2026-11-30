@@ -153,12 +153,24 @@ def test_adapter_normalizes_output_to_time_ch():
     assert result.key == "kf_pred"
 
 
-def test_adapter_requires_time_axis():
+def test_adapter_requires_stream_axis():
     proc = DecodeOutputAdapterProcessor(output_labels=["vx", "vy"])
     message = _adapter_message(np.arange(2).reshape(1, 2), dims=["win", "ch"], with_time=False)
 
-    with pytest.raises(ValueError, match="time"):
+    with pytest.raises(ValueError, match="expected a 'win' axis"):
         proc(message)
+
+
+def test_adapter_reads_a_renamed_stream_dim():
+    """#36: the decoder output's stream dim is resolved, not assumed to be called "time"."""
+    proc = DecodeOutputAdapterProcessor(output_labels=["vx", "vy"])
+    t_axis = AxisArray.TimeAxis(fs=50.0, offset=3.0)
+    message = AxisArray(np.zeros((4, 2)), dims=["t", "state"], axes={"t": t_axis}, stream_dim="t", key="kf")
+
+    result = proc(message)
+
+    assert result.dims == ["time", "ch"]  # the adapter's uniform output contract
+    assert result.axes["time"] == t_axis
 
 
 # --- windowed path integration ----------------------------------------------

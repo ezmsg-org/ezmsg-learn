@@ -13,7 +13,7 @@ from ezmsg.util.messages.util import replace
 
 from .._optional import missing_extra
 from ..model.mlp_old import MLP
-from ..util import with_fingerprint
+from ..util import feature_dim, with_fingerprint
 
 try:
     import torch
@@ -74,13 +74,14 @@ class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, ML
         pass
 
     def _hash_message(self, message: AxisArray) -> int:
-        # The model is built for the number of input channels; input is cast to the settings' dtype.
-        return message.data.shape[message.get_axis_idx("ch")]
+        # The model is built for the number of input features; input is cast to the settings' dtype.
+        # The feature dim's name matters too: the output axis is built under it.
+        return hash((feature_dim(message), message.data.shape[-1]))
 
     def _reset_state(self, message: AxisArray) -> None:
         # Create the model
         self._state.model = MLP(
-            in_channels=message.data.shape[message.get_axis_idx("ch")],
+            in_channels=message.data.shape[-1],
             hidden_channels=self.settings.hidden_channels,
             norm_layer=self.settings.norm_layer,
             activation_layer=self.settings.activation_layer,
@@ -125,7 +126,9 @@ class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, ML
         # Create the output channel axis for reuse in each output.
         n_output_channels = self.settings.hidden_channels[-1]
         self._state.chan_ax = with_fingerprint(
-            AxisArray.CoordinateAxis(data=np.array([f"ch{_}" for _ in range(n_output_channels)]), dims=["ch"])
+            AxisArray.CoordinateAxis(
+                data=np.array([f"ch{_}" for _ in range(n_output_channels)]), dims=[feature_dim(message)]
+            )
         )
         self._state.configs = ConfigChain(self._state.chan_ax.fingerprint, self.settings.single_precision)
 
@@ -183,7 +186,7 @@ class MLPProcessor(BaseAdaptiveTransformer[MLPSettings, AxisArray, AxisArray, ML
             data=output.cpu().numpy(),
             axes={
                 **message.axes,
-                "ch": self.state.chan_ax,
+                feature_dim(message): self.state.chan_ax,
             },
             config_id=self.state.configs.update(message.config_id),
         )

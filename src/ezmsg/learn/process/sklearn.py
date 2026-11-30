@@ -15,7 +15,7 @@ from ezmsg.util.messages.axisarray import AxisArray, compute_config_id
 from ezmsg.util.messages.util import replace
 
 from .._optional import missing_extra
-from ..util import with_fingerprint
+from ..util import feature_dim, with_fingerprint
 
 try:
     import pandas as pd
@@ -81,7 +81,8 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
     - `predict`, River's `predict_many`, or `predict_one` for inference.
     - Optional model checkpoint loading and saving.
 
-    The processor expects and outputs `AxisArray` messages with a `"ch"` (channel) axis.
+    The processor reads features from the input's last dimension (``"ch"`` usually) and writes
+    its predictions along a dimension of the same name.
 
     See :class:`SklearnModelSettings` for configuration options.
 
@@ -120,7 +121,7 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
         # Try loading from checkpoint first
         if self.settings.checkpoint_path:
             self.load_checkpoint(self.settings.checkpoint_path)
-            n_input = message.data.shape[message.get_axis_idx("ch")]
+            n_input = message.data.shape[-1]
             if hasattr(self._state.model, "n_features_in_"):
                 expected = self._state.model.n_features_in_
                 if expected != n_input:
@@ -133,7 +134,8 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
 
     def _hash_message(self, message: AxisArray) -> int:
         # The model is built for a number of input features; channel labels, key and dtype do not matter to it.
-        return message.data.shape[message.get_axis_idx("ch")]
+        # Not the feature dim's name either: fit(X, y) sizes the model against a stand-in (time, ch) message.
+        return message.data.shape[-1]
 
     def _reset_segment(self, message: AxisArray) -> None:
         # All state is the (possibly trained) model, which a gap in the data does not invalidate.
@@ -151,11 +153,9 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
             self._state.model.partial_fit(X, y, **kwargs)
         elif hasattr(self._state.model, "learn_many"):
             df_X = pd.DataFrame(message.data, columns=[f"f{i}" for i in range(message.data.shape[1])])
-            name = (
-                message.attrs["trigger"].value.axes["ch"].data[0]
-                if hasattr(message.attrs["trigger"].value, "axes") and "ch" in message.attrs["trigger"].value.axes
-                else "target"
-            )
+            target = message.attrs["trigger"].value
+            target_axis = target.axes.get(feature_dim(target)) if isinstance(target, AxisArray) else None
+            name = target_axis.data[0] if hasattr(target_axis, "data") else "target"
             ser_y = pd.Series(
                 data=np.asarray(message.attrs["trigger"].value.data).flatten(),
                 name=name,
@@ -202,7 +202,7 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
             return None
         X = message.data
         original_shape = X.shape
-        n_input = X.shape[message.get_axis_idx("ch")]
+        n_input = X.shape[-1]
 
         # Ensure X is 2D
         X = X.reshape(-1, n_input)
@@ -264,13 +264,15 @@ class SklearnModelProcessor(BaseAdaptiveTransformer[SklearnModelSettings, AxisAr
                 chan_labels = np.asarray(classes)
             else:
                 chan_labels = np.arange(output_shape[1])
-            self._state.chan_ax = with_fingerprint(AxisArray.CoordinateAxis(data=chan_labels, dims=["ch"]))
+            self._state.chan_ax = with_fingerprint(
+                AxisArray.CoordinateAxis(data=chan_labels, dims=[feature_dim(message)])
+            )
             self._state.configs = ConfigChain(self._state.chan_ax.fingerprint, y_pred.dtype.str)
 
         return replace(
             message,
             data=y_pred,
-            axes={**message.axes, "ch": self._state.chan_ax},
+            axes={**message.axes, feature_dim(message): self._state.chan_ax},
             config_id=self._state.configs.update(message.config_id),
         )
 

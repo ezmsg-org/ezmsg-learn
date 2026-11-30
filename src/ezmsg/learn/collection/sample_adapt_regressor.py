@@ -17,6 +17,7 @@ from ezmsg.baseproc import (
     BaseTransformerUnit,
     SampleTriggerMessage,
     processor_state,
+    resolve_stream_dim,
     suppress_axis_deprecation,
     warn_axis_deprecated,
 )
@@ -116,14 +117,14 @@ class DecodeOutputAdapterProcessor(
                 AxisArray.CoordinateAxis(data=np.asarray([f"ch{i}" for i in range(data.shape[-1])]), dims=["ch"])
             )
 
-        # The decoder engines carry a ``time`` axis through (kalman keeps the
-        # input's; the torch path inherits the windower's renamed ``win``->``time``
-        # axis). Require it rather than silently emitting untimed samples — a
-        # missing time axis means the upstream layout changed and downstream
-        # timing/outlet behavior would be wrong.
-        if "time" not in message.axes:
+        # The decoder engines carry the stream's axis through (kalman keeps the
+        # input's; the torch path inherits the windower's). Require it rather than
+        # silently emitting untimed samples — a missing stream axis means the
+        # upstream layout changed and downstream timing/outlet behavior would be wrong.
+        stream = resolve_stream_dim(message)
+        if stream not in message.axes:
             raise ValueError(
-                "DecodeOutputAdapter expected a 'time' axis on the decoder output "
+                f"DecodeOutputAdapter expected a {stream!r} axis on the decoder output "
                 f"(got dims={message.dims}, axes={list(message.axes)}); the upstream "
                 "windowing/regressor layout changed."
             )
@@ -131,7 +132,7 @@ class DecodeOutputAdapterProcessor(
             message,
             data=data,
             dims=["time", "ch"],
-            axes={"ch": ch_axis, "time": message.axes["time"]},
+            axes={"ch": ch_axis, "time": message.axes[stream]},
             key=f"{message.key}_pred",
             stream_dim="time",
             config_id=self.state.configs.update(message.config_id, own=(ch_axis.fingerprint,)),
