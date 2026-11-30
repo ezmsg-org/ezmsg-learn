@@ -15,7 +15,7 @@ dependencies = [
     # package named with a pre-release marker in *this* file.
     "ezmsg>=3.10.0b7",
     "ezmsg-baseproc>=1.17.0",
-    "ezmsg-sigproc>=3.13.0",  # AffineTransform keeps its weights across a segment; config_id chaining
+    "ezmsg-sigproc>=3.15.0",  # AffineTransform keeps its weights across a segment; config_id chaining
     "numpy",
     "scipy",
     "array-api-compat",
