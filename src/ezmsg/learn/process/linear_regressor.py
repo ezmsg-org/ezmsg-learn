@@ -1,3 +1,4 @@
+import warnings
 from dataclasses import field
 
 import ezmsg.core as ez
@@ -115,7 +116,7 @@ class LinearRegressorTransformer(
         )
 
 
-class AdaptiveLinearRegressorUnit(
+class LinearRegressorUnit(
     BaseAdaptiveTransformerUnit[
         LinearRegressorSettings,
         AxisArray,
@@ -123,4 +124,24 @@ class AdaptiveLinearRegressorUnit(
         LinearRegressorTransformer,
     ]
 ):
+    """Fit a static linear regressor on each training sample and predict with it.
+
+    Each sample refits the model from scratch; for incremental fitting use
+    :class:`ezmsg.learn.process.adaptive_linear_regressor.AdaptiveLinearRegressorUnit`.
+    """
+
     SETTINGS = LinearRegressorSettings
+
+
+def __getattr__(name: str):
+    # This Unit shared its name with the incremental one in adaptive_linear_regressor (#30).
+    if name == "AdaptiveLinearRegressorUnit":
+        warnings.warn(
+            "ezmsg.learn.process.linear_regressor.AdaptiveLinearRegressorUnit is renamed LinearRegressorUnit: "
+            "it refits from each sample rather than adapting. The incremental regressor is "
+            "ezmsg.learn.process.adaptive_linear_regressor.AdaptiveLinearRegressorUnit.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return LinearRegressorUnit
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
