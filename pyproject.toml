@@ -6,7 +6,7 @@ authors = [
     { name = "Chadwick Boulay", email = "chadwick.boulay@gmail.com" }
 ]
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dynamic = ["version"]
 dependencies = [
     # 3.10.0b3 for CoordinateAxis.fingerprint and AxisArray.stream_dim, which
@@ -50,7 +50,7 @@ dependencies = [
 sklearn = [
     "pandas>=2.2",
     "river>=0.22.0",
-    "scikit-learn>=1.6.0",
+    "scikit-learn>=1.8.0",
 ]
 torch = [
     "torch>=2.6.0",
@@ -109,7 +109,7 @@ pythonpath = [
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 # Exclude auto-generated files
 exclude = ["*/__version__.py"]
 

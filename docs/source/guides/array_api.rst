@@ -160,7 +160,7 @@ To use dispatch, enable it before creating the estimator:
 Estimators that do **not** support Array API dispatch:
 
 - ``IncrementalPCA``, ``MiniBatchNMF`` — only batch ``PCA`` is supported
-- ``SGDClassifier``, ``SGDRegressor``, ``PassiveAggressiveRegressor``
+- ``SGDClassifier``, ``SGDRegressor``
 - All river models
 
 

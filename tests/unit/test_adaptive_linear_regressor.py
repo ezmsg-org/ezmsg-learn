@@ -155,3 +155,57 @@ def test_adaptive_linear_regressor_emits_nothing_before_training(model_type: str
     """#33: an untrained regressor returned a bare placeholder message instead of nothing."""
     _, signal = _make_signal()
     assert AdaptiveLinearRegressorTransformer(model_type=model_type)(signal) is None
+
+
+def test_par_uses_sgd_regressor_without_passive_aggressive_class(monkeypatch):
+    """model_type='par' works on scikit-learn 1.10+ where PassiveAggressiveRegressor is removed."""
+    import warnings
+
+    monkeypatch.delattr(sklearn.linear_model, "PassiveAggressiveRegressor", raising=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        proc = AdaptiveLinearRegressorTransformer(model_type="par")
+
+    model = proc.state.model
+    assert isinstance(model, sklearn.linear_model.SGDRegressor)
+    assert model.loss == "epsilon_insensitive"
+    assert model.penalty is None
+    assert model.learning_rate == "pa1"
+    assert model.eta0 == 1.0
+
+
+def test_par_translates_legacy_and_sgd_kwargs(monkeypatch):
+    monkeypatch.delattr(sklearn.linear_model, "PassiveAggressiveRegressor", raising=False)
+
+    legacy = AdaptiveLinearRegressorTransformer(
+        model_type="par",
+        model_kwargs={"C": 0.25, "loss": "squared_epsilon_insensitive", "epsilon": 0.05},
+    ).state.model
+    assert isinstance(legacy, sklearn.linear_model.SGDRegressor)
+    assert legacy.loss == "epsilon_insensitive"
+    assert legacy.learning_rate == "pa2"
+    assert legacy.eta0 == 0.25
+    assert legacy.epsilon == 0.05
+    assert legacy.penalty is None
+
+    modern = AdaptiveLinearRegressorTransformer(
+        model_type="par",
+        model_kwargs={"eta0": 0.5, "learning_rate": "pa2"},
+    ).state.model
+    assert isinstance(modern, sklearn.linear_model.SGDRegressor)
+    assert modern.loss == "epsilon_insensitive"
+    assert modern.learning_rate == "pa2"
+    assert modern.eta0 == 0.5
+    assert modern.penalty is None
+
+
+def test_par_rejects_conflicting_kwargs():
+    with pytest.raises(ValueError, match="not both"):
+        AdaptiveLinearRegressorTransformer(model_type="par", model_kwargs={"C": 0.5, "eta0": 0.5})
+
+    with pytest.raises(ValueError, match="learning_rate='pa2'"):
+        AdaptiveLinearRegressorTransformer(
+            model_type="par",
+            model_kwargs={"loss": "squared_epsilon_insensitive", "learning_rate": "pa1"},
+        )
