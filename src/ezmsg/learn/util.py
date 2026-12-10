@@ -68,6 +68,37 @@ class StaticLinearRegressor(str, Enum):
     RIDGE = "ridge"
 
 
+def _passive_aggressive_regressor(**kwargs):
+    """Build a Passive-Aggressive regressor backed by :class:`~sklearn.linear_model.SGDRegressor`.
+
+    scikit-learn 1.8 deprecated ``PassiveAggressiveRegressor`` in favour of
+    ``SGDRegressor(loss="epsilon_insensitive", penalty=None, learning_rate="pa1", eta0=1.0)``
+    and scikit-learn 1.10 removed the class. Legacy ``PassiveAggressiveRegressor``
+    parameters (``C`` and ``loss="squared_epsilon_insensitive"``) are translated
+    so existing configs continue to work.
+    """
+    import sklearn.linear_model
+
+    params = dict(kwargs)
+    if "C" in params and "eta0" in params:
+        raise ValueError("Pass either 'C' or 'eta0' for Passive-Aggressive regression, not both.")
+    if "C" in params:
+        params["eta0"] = params.pop("C")
+
+    loss = params.get("loss", "epsilon_insensitive")
+    if loss == "squared_epsilon_insensitive":
+        if "learning_rate" in params and params["learning_rate"] != "pa2":
+            raise ValueError("loss='squared_epsilon_insensitive' requires learning_rate='pa2'.")
+        params["loss"] = "epsilon_insensitive"
+        params["learning_rate"] = "pa2"
+    else:
+        params.setdefault("loss", "epsilon_insensitive")
+        params.setdefault("learning_rate", "pa1")
+    params.setdefault("penalty", None)
+    params.setdefault("eta0", 1.0)
+    return sklearn.linear_model.SGDRegressor(**params)
+
+
 # The registries below are built on demand so that the enums and
 # :class:`ClassifierMessage` -- which need nothing beyond ezmsg -- stay importable
 # without the ``sklearn`` extra installed.
@@ -82,7 +113,7 @@ def _adaptive_regressors() -> dict:
         AdaptiveLinearRegressor.LINEAR: river.linear_model.LinearRegression,
         AdaptiveLinearRegressor.LOGISTIC: river.linear_model.LogisticRegression,
         AdaptiveLinearRegressor.SGD: sklearn.linear_model.SGDRegressor,
-        AdaptiveLinearRegressor.PAR: sklearn.linear_model.PassiveAggressiveRegressor,
+        AdaptiveLinearRegressor.PAR: _passive_aggressive_regressor,
         # AdaptiveLinearRegressor.MLP: MLPClassifier,
     }
 
