@@ -40,11 +40,10 @@ from ..util import with_fingerprint
 #: Default torch model class used when ``model_type == "mlp"``.
 DEFAULT_TORCH_MODEL_CLASS = "ezmsg.learn.model.mlp.MLP"
 
-#: ``model_type`` tokens routed to a non-linear regressor engine. Everything
-#: else (``linear``/``logistic``/``sgd``/``par``/``ridge``) is handled by
-#: :class:`AdaptiveLinearRegressorUnit` as before.
+#: Engines without an incremental sample path.
 _TORCH_MODEL_TYPE = "mlp"
 _KALMAN_MODEL_TYPE = "kalman"
+_RIDGE_MODEL_TYPE = "ridge"
 
 
 def _model_type_token(model_type) -> str:
@@ -54,13 +53,14 @@ def _model_type_token(model_type) -> str:
 
 
 def _model_backend(model_type) -> str:
-    """Map ``model_type`` to the regressor engine that handles it:
-    ``"torch"`` (MLP), ``"kalman"``, or ``"linear"`` (River/sklearn)."""
+    """Only the linear backend accepts incremental samples."""
     token = _model_type_token(model_type)
     if token == _TORCH_MODEL_TYPE:
         return "torch"
     if token == _KALMAN_MODEL_TYPE:
         return "kalman"
+    if token == _RIDGE_MODEL_TYPE:
+        return "ridge"
     return "linear"
 
 
@@ -152,10 +152,10 @@ class DecodeOutputAdapter(
 
 class SampleAdaptRegressorSettings(ez.Settings):
     # Regressor backend/model. Accepts the AdaptiveLinearRegressor enum (or its
-    # string value) for the River/sklearn engines, plus the strings ``"mlp"``
-    # and ``"kalman"`` which route to the torch / refit-Kalman engines.
+    # string value) for online fitting, plus "ridge", "mlp" and "kalman"
+    # for fitted sklearn, torch and refit-Kalman inference, respectively.
     model_type: AdaptiveLinearRegressor | str = AdaptiveLinearRegressor.LINEAR
-    """Regressor backend/model."""
+    """Regressor backend/model. Use ``ridge`` with a fitted Ridge or RidgeCV checkpoint for inference."""
 
     model_path: str | None = None
     """Optional path to a pre-trained checkpoint. Format depends on the
@@ -208,8 +208,7 @@ class SampleAdaptRegressorSettings(ez.Settings):
 def _build_regressor_unit(settings: SampleAdaptRegressorSettings):
     """Factory: construct the single regressor unit for ``settings.model_type``.
 
-    Returns ``(unit, backend)`` where ``backend`` is ``"linear"`` (River/sklearn
-    via ``AdaptiveLinearRegressorUnit``), ``"torch"`` (mlp), or ``"kalman"``.
+    Returns the unit and the backend name used for configuration and wiring.
     """
     backend = _model_backend(settings.model_type)
     if backend == "torch":
@@ -218,6 +217,12 @@ def _build_regressor_unit(settings: SampleAdaptRegressorSettings):
         return TorchModelUnit(), backend
     if backend == "kalman":
         return RefitKalmanFilterUnit(), backend
+    if backend == "ridge":
+        from ezmsg.learn.process.sklearn import SklearnModelUnit
+
+        if not settings.model_path:
+            raise ValueError("Ridge inference requires a fitted checkpoint in model_path")
+        return SklearnModelUnit(), backend
 
     from ezmsg.learn.process.adaptive_linear_regressor import AdaptiveLinearRegressorUnit
 
@@ -241,6 +246,11 @@ def _build_regressor_settings(backend: str, settings: SampleAdaptRegressorSettin
             steady_state=settings.steady_state,
         )
 
+    if backend == "ridge":
+        from ezmsg.learn.process.sklearn import SklearnModelSettings
+
+        return SklearnModelSettings(model_class="sklearn.linear_model.Ridge", checkpoint_path=settings.model_path)
+
     from ezmsg.learn.process.adaptive_linear_regressor import AdaptiveLinearRegressorSettings
 
     return AdaptiveLinearRegressorSettings(
@@ -255,7 +265,7 @@ def build_sample_adapt_regressor(
 ) -> ez.Collection:
     """Build a decode collection wired around a single regressor engine.
 
-    The regressor backend (River/sklearn, torch-mlp, or refit-Kalman) is selected
+    The backend (adaptive linear, fitted ridge, torch-mlp, or refit-Kalman) is selected
     from ``settings.model_type`` and the collection class is defined dynamically
     so the graph contains exactly the units that backend uses — no inert,
     declared-but-unwired units. The signal path (and, for the linear engine, the
@@ -265,7 +275,9 @@ def build_sample_adapt_regressor(
     regressor, backend = _build_regressor_unit(settings)
     use_window = settings.decode_window_dur is not None
     use_sample_path = backend == "linear"  # online-adaptation path (River/sklearn)
-    needs_adapter = backend != "linear"  # torch/kalman outputs need normalizing
+    needs_adapter = backend in ("torch", "kalman")
+    # Even a one-bin checkpoint can receive (time, ch, feature) from replay.
+    use_flatten = use_window or backend == "ridge"
 
     class SampleAdaptRegressor(ez.Collection):
         SETTINGS = SampleAdaptRegressorSettings
@@ -278,6 +290,7 @@ def build_sample_adapt_regressor(
         REGRESSOR = regressor
         if use_window:
             WINDOW = Window()
+        if use_flatten:
             FLATTEN = Flatten()
         if use_sample_path:
             RESAMPLE = ResampleUnit()
@@ -302,9 +315,10 @@ def build_sample_adapt_regressor(
                         zero_pad_until="none" if self.SETTINGS.decode_window_shift is not None else "input",
                     )
                 )
+            if use_flatten:
                 self.FLATTEN.apply_settings(
                     FlattenSettings(
-                        preserve_axis="win",
+                        preserve_axis="win" if use_window else "time",
                         sample_axis="time",
                         feature_axis="ch",
                     )
@@ -344,19 +358,16 @@ def build_sample_adapt_regressor(
                     ]
                 )
 
+            source = self.INPUT_SIGNAL
             if use_window:
-                network.extend(
-                    [
-                        (self.INPUT_SIGNAL, self.WINDOW.INPUT_SIGNAL),
-                        (self.WINDOW.OUTPUT_SIGNAL, self.FLATTEN.INPUT_SIGNAL),
-                        (self.FLATTEN.OUTPUT_SIGNAL, self.REGRESSOR.INPUT_SIGNAL),
-                    ]
-                )
-            else:
-                network.append((self.INPUT_SIGNAL, self.REGRESSOR.INPUT_SIGNAL))
+                network.append((source, self.WINDOW.INPUT_SIGNAL))
+                source = self.WINDOW.OUTPUT_SIGNAL
+            if use_flatten:
+                network.append((source, self.FLATTEN.INPUT_SIGNAL))
+                source = self.FLATTEN.OUTPUT_SIGNAL
+            network.append((source, self.REGRESSOR.INPUT_SIGNAL))
 
-            # River/sklearn already emits the canonical (time, ch) ``_pred``
-            # contract; torch/kalman route through the adapter to match it.
+            # River and sklearn already emit (time, ch).
             if needs_adapter:
                 network.append((self.REGRESSOR.OUTPUT_SIGNAL, self.ADAPTER.INPUT_SIGNAL))
                 network.append((self.ADAPTER.OUTPUT_SIGNAL, self.OUTPUT_SIGNAL))

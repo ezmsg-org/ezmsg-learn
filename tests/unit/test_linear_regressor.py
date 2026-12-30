@@ -1,7 +1,10 @@
+import pickle
+
 import numpy as np
 import pytest
 from ezmsg.baseproc import SampleTriggerMessage
-from ezmsg.util.messages.axisarray import AxisArray, replace
+from ezmsg.util.messages.axisarray import AxisArray, compute_config_id, replace
+from sklearn.linear_model import LinearRegression, Ridge, RidgeCV
 
 from ezmsg.learn.process.linear_regressor import LinearRegressorTransformer
 
@@ -55,3 +58,46 @@ def test_linear_regressor_emits_nothing_before_training():
     """#33: an untrained regressor returned a bare placeholder message instead of nothing."""
     sig = AxisArray(np.zeros((10, 3)), dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0)})
     assert LinearRegressorTransformer(model_type="ridge")(sig) is None
+
+
+@pytest.mark.parametrize("estimator", [LinearRegression, Ridge, RidgeCV])
+@pytest.mark.parametrize("targets", [1, 2])
+def test_checkpoint_predicts_without_training(tmp_path, estimator, targets):
+    x = np.random.default_rng(3).normal(size=(32, 4))
+    y = x[:, 0] if targets == 1 else x[:, :2]
+    model = estimator().fit(x, y)
+    path = tmp_path / "model.pkl"
+    path.write_bytes(pickle.dumps(model))
+    proc = LinearRegressorTransformer(settings_path=str(path))
+    signal = AxisArray(
+        data=x,
+        dims=["t", "feat"],
+        axes={"t": AxisArray.TimeAxis(fs=50), "feat": AxisArray.CoordinateAxis(data=np.arange(4), dims=["feat"])},
+        key="input",
+        stream_dim="t",
+    )
+    signal = replace(signal, config_id=compute_config_id(signal))
+    empty = proc(replace(signal, data=x[:0]))
+    expected = model.predict(x)
+    assert empty.data.shape == expected[:0].shape
+    signal = replace(signal, axes={**signal.axes, "t": AxisArray.TimeAxis(fs=50, offset=2.0)}, segment=2)
+    result = proc(signal)
+    np.testing.assert_allclose(result.data, expected)
+    assert result.stream_dim == "t"
+    assert result.axes["t"] == signal.axes["t"]
+    assert result.segment == signal.segment
+    assert result.key == "input_pred"
+    assert result.config_id is not None
+    assert result.dims == (["t"] if targets == 1 else ["t", "feat"])
+    if targets == 2:
+        assert result.axes["feat"].data.tolist() == ["ch0", "ch1"]
+    with pytest.raises(ValueError, match="expects 4 features, but got 3"):
+        proc(AxisArray(x[:, :3], dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=50)}))
+
+
+def test_unfitted_checkpoint_waits_for_training(tmp_path):
+    path = tmp_path / "unfitted.pkl"
+    path.write_bytes(pickle.dumps(Ridge()))
+    proc = LinearRegressorTransformer(settings_path=str(path))
+    x = AxisArray(np.ones((10, 3)), dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=50)})
+    assert proc(x) is None
