@@ -39,6 +39,26 @@ Base (`pip install ezmsg-learn`) — `ezmsg`, `ezmsg-baseproc`, `ezmsg-sigproc`,
 `collection.sample_adapt_regressor` imports its backend lazily, so it needs only the extra for the `model_type` in use — and none at all for `model_type="kalman"`.
 
 
+## Predict from a fitted Ridge checkpoint
+
+Install `ezmsg-learn[sklearn]`. Set `model_type="ridge"` for inference from a fitted scikit-learn `Ridge` or `RidgeCV` estimator. Only load trusted pickle files. For a model trained on five consecutive 20 ms bins, use
+
+```python
+from ezmsg.learn.collection.sample_adapt_regressor import (
+    SampleAdaptRegressorSettings,
+    build_sample_adapt_regressor,
+)
+
+decoder = build_sample_adapt_regressor(SampleAdaptRegressorSettings(
+    model_type="ridge",
+    model_path="ridge.pkl",
+    decode_window_dur=0.100,
+    decode_window_shift=0.020,
+))
+```
+
+Connect the feature stream to `INPUT_SIGNAL`. Match the training feature order within each bin and arrange bins from oldest to newest. Omit the window settings for a single-bin model. Ridge uses the checkpoint for prediction without online updates. For incremental fitting, select an adaptive linear backend.
+
 ## Development
 
 We use [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for development.

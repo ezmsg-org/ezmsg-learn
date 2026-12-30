@@ -1,7 +1,10 @@
+import pickle
+
 import numpy as np
 import pytest
 from ezmsg.sigproc.window import WindowSettings, WindowTransformer
-from ezmsg.util.messages.axisarray import AxisArray
+from ezmsg.util.messages.axisarray import AxisArray, compute_config_id
+from sklearn.linear_model import Ridge, RidgeCV
 
 from ezmsg.learn.collection.sample_adapt_regressor import (
     DecodeOutputAdapterProcessor,
@@ -13,6 +16,7 @@ from ezmsg.learn.collection.sample_adapt_regressor import (
 from ezmsg.learn.process.adaptive_linear_regressor import AdaptiveLinearRegressorUnit
 from ezmsg.learn.process.flatten import FlattenSettings, FlattenTransformer
 from ezmsg.learn.process.refit_kalman import RefitKalmanFilterUnit
+from ezmsg.learn.process.sklearn import SklearnModelUnit
 from ezmsg.learn.process.torch import TorchModelUnit
 
 
@@ -33,7 +37,7 @@ def _build(**kwargs):
         ("logistic", "linear"),
         ("sgd", "linear"),
         ("par", "linear"),
-        ("ridge", "linear"),
+        ("ridge", "ridge"),
         ("mlp", "torch"),
         ("MLP", "torch"),
         ("kalman", "kalman"),
@@ -59,6 +63,40 @@ def test_build_regressor_unit_selects_engine(model_type, expected_backend, expec
 
 
 # --- collection topology -----------------------------------------------------
+
+
+@pytest.mark.parametrize("bins", [1, 3])
+@pytest.mark.parametrize("estimator", [Ridge, RidgeCV])
+def test_ridge_replay_uses_fitted_checkpoint(tmp_path, bins, estimator):
+    x = np.random.default_rng(42).standard_normal((32, 3, 2))
+    windows = np.stack([x[i : i + bins].ravel() for i in range(len(x) - bins + 1)])
+    model = estimator().fit(windows, windows[:, :2])
+    path = tmp_path / "ridge.pkl"
+    path.write_bytes(pickle.dumps(model))
+    collection = _build(
+        model_type="ridge",
+        model_path=str(path),
+        decode_window_dur=bins / 50 if bins > 1 else None,
+        decode_window_shift=1 / 50 if bins > 1 else None,
+    )
+    assert isinstance(collection.REGRESSOR, SklearnModelUnit)
+    assert not hasattr(collection, "SEQSEQSAMPLER")
+    assert not hasattr(collection, "ADAPTER")
+    assert (collection.FLATTEN.OUTPUT_SIGNAL, collection.REGRESSOR.INPUT_SIGNAL) in collection.network()
+    msg = AxisArray(x, dims=["time", "ch", "feature"], axes={"time": AxisArray.TimeAxis(fs=50)})
+    msg.config_id = compute_config_id(msg)
+    if bins > 1:
+        msg = WindowTransformer(settings=collection.WINDOW.SETTINGS)(msg)
+    vector = FlattenTransformer(settings=collection.FLATTEN.SETTINGS)(msg)
+    collection.REGRESSOR.create_processor()
+    out = collection.REGRESSOR.processor(vector)
+    np.testing.assert_allclose(out.data, model.predict(windows))
+    assert out.dims == ["time", "ch"]
+
+
+def test_ridge_requires_fitted_checkpoint():
+    with pytest.raises(ValueError, match="model_path"):
+        _build(model_type="ridge")
 
 
 def test_linear_backend_wires_sample_path_and_no_adapter():

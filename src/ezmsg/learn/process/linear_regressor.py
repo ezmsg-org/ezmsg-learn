@@ -13,7 +13,7 @@ from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray, compute_config_id, replace
 
 from .._optional import missing_extra
-from ..util import RegressorType, StaticLinearRegressor, feature_count, get_regressor
+from ..util import RegressorType, StaticLinearRegressor, feature_count, feature_dim, get_regressor, with_fingerprint
 
 try:
     from sklearn.linear_model._base import LinearModel
@@ -24,6 +24,7 @@ except ImportError as exc:
 class LinearRegressorSettings(ez.Settings):
     model_type: StaticLinearRegressor = StaticLinearRegressor.LINEAR
     settings_path: str | None = None
+    """Pickled sklearn estimator. A fitted checkpoint can predict before any training samples arrive."""
     model_kwargs: dict = field(default_factory=dict)
 
 
@@ -69,12 +70,33 @@ class LinearRegressorTransformer(
         # A new feature count: the fit no longer applies, so start again from the settings' model.
         self._init_model()
         self.state.template = None
+        self.state.configs = None
         expected = getattr(self.state.model, "n_features_in_", None)
         n_features = feature_count(message, resolve_stream_dim(message, self.STREAMING_DIMS))
         if expected is not None and expected != n_features:
             raise ValueError(
                 f"Model from {self.settings.settings_path} expects {expected} features, but got {n_features}"
             )
+        if hasattr(self.state.model, "coef_"):
+            # A fitted sklearn checkpoint has no target AxisArray. Its coefficients
+            # give the prediction shape even when the first signal is empty.
+            stream = resolve_stream_dim(message, self.STREAMING_DIMS)
+            dims = [stream]
+            axes = {stream: message.axes[stream]}
+            output_shape = np.shape(self.state.model.coef_)[:-1]
+            if output_shape:
+                features = feature_dim(message)
+                dims.append(features)
+                labels = np.array([f"ch{i}" for i in range(output_shape[0])])
+                axes[features] = with_fingerprint(AxisArray.CoordinateAxis(data=labels, dims=[features]))
+            self.state.template = AxisArray(
+                data=np.empty((0, *output_shape), dtype=self.state.model.coef_.dtype),
+                dims=dims,
+                axes=axes,
+                stream_dim=stream,
+                key=message.key + "_pred",
+            )
+            self.state.configs = ConfigChain(compute_config_id(self.state.template))
 
     def partial_fit(self, message: AxisArray) -> None:
         if np.any(np.isnan(message.data)):
